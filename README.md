@@ -23,6 +23,10 @@ Aplikasi menggunakan fungsi serverless Vercel pada folder `api/`. Untuk menguji 
 
 API key hanya dibaca oleh fungsi server. Jangan menaruh key di `index.html`, file konfigurasi publik, atau commit Git. Fitur non-AI tetap dapat digunakan tanpa kedua key tersebut. Gemini memakai model `gemini-3.5-flash-lite` untuk tes koneksi. Tes koneksi mencoba ulang gangguan sementara; kesalahan key, kuota, atau akses model tetap perlu diperbaiki di akun penyedia.
 
+## Catatan AI Outpainting
+
+Foto otomatis diskalakan dan dikodekan ulang di browser sebelum dikirim (orientasi EXIF diterapkan, tiap sisi perluasan maksimal 700 px, berkas maksimal ±2,8 MB), sehingga foto portrait tinggi dari kamera ponsel tidak lagi ditolak. Foto yang sudah landscape ditolak dengan pesan yang jelas. Tes Gemini otomatis mencoba ulang tanpa `thinkingConfig` bila parameter itu ditolak.
+
 ## Mengatur tampilan
 
 Buka **Pengaturan → Atur tampilan workspace** untuk:
@@ -33,6 +37,10 @@ Buka **Pengaturan → Atur tampilan workspace** untuk:
 - Menyimpan atau memulihkan susunan bawaan.
 
 Preferensi tampilan disimpan di penyimpanan lokal browser pada perangkat tersebut. Preferensi tidak otomatis berpindah ke perangkat lain.
+
+## Panel pilihan berkas
+
+Setiap kali pengguna memilih berkas pada alat, panel pilihan menampilkan daftar berkas yang akan diproses. Gambar ditampilkan sebagai thumbnail; berkas lain ditampilkan dengan nama dan ukuran. Pengguna dapat membatalkan satu berkas dari daftar atau membatalkan seluruh pilihan sebelum menekan tombol proses.
 
 ## Penyimpanan dan privasi
 

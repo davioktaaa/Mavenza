@@ -109,6 +109,33 @@ const layoutChecks = [
 ];
 for (const [name, ok] of layoutChecks) ok ? pass(name) : fail(name);
 
+const outpaintSourceV6 = await readFile(resolve(root, 'api/outpaint.js'), 'utf8');
+const v6Checks = [
+  ['floating mascot UI and controls are removed', !/id="mv"|id="mt"|id="mi"|id="bb"/.test(html)],
+  ['clean responsive workspace styling is present', html.includes('max-width:1160px') && html.includes('grid-template-columns:repeat(4,minmax(0,1fr))')],
+  ['outpaint sends validated data URI directly to fal', outpaintSourceV6.includes('image_url: body.image') && !outpaintSourceV6.includes('fal.storage.upload')],
+  ['outpaint maps provider auth, billing, validation and busy errors', ['FAL_KEY ditolak','Saldo atau kredit','menolak foto atau parameter','membatasi permintaan'].every(x => outpaintSourceV6.includes(x))],
+  ['legacy mascot runtime is removed', !/MAVRÉX|Maskot|id="mv"|id="mt"/.test(html)],
+];
+for (const [name, ok] of v6Checks) ok ? pass(name) : fail(name);
+
+const filePanelChecks = [
+  ['selected-file panel renders image thumbnails', /file-preview-list/.test(html) && /URL\.createObjectURL\(file\)/.test(html)],
+  ['selected files can be removed individually', /data-file-remove/.test(html) && /files\.splice\(Number\(remove\.dataset\.fileRemove\),1\)/.test(html)],
+  ['all selected files can be cleared', /data-file-clear/.test(html) && /if\(clear\)files\.length=0/.test(html)],
+  ['file selection updates the native FileList', /input\.files=dt\.files/.test(html)],
+];
+for (const [name, ok] of filePanelChecks) ok ? pass(name) : fail(name);
+
+const v7Checks = [
+  ['outpaint client rescales photo and respects EXIF orientation', html.includes('sx.drawImage(im,0,0,pw,ph)') && html.includes('Math.min(1,1380/need')],
+  ['outpaint client explains result download failures', html.includes('gagal diunduh ke browser')],
+  ['Gemini client waits long enough for server retries', html.includes('abort(),55000)')],
+  ['Gemini route falls back when thinking config is rejected', (await readFile(resolve(root, 'api/gemini-test.js'), 'utf8')).includes('useThinking = false')],
+  ['service worker never returns an empty response and skips /api', (await readFile(resolve(root, 'sw.js'), 'utf8')).includes('Response.error()') && (await readFile(resolve(root, 'sw.js'), 'utf8')).includes('/api/')],
+];
+for (const [name, ok] of v7Checks) ok ? pass(name) : fail(name);
+
 if (failures.length) {
   console.error(`\n${failures.length} check(s) failed.`);
   process.exitCode = 1;

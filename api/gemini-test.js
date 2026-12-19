@@ -1,3 +1,4 @@
+export const config = { maxDuration: 60 };
 const ALLOWED_MODELS = new Set(["gemini-3.5-flash-lite"]);
 
 function respond(res, status, payload) {
@@ -39,27 +40,31 @@ export default async function handler(req, res) {
   const model = ALLOWED_MODELS.has(requested) ? requested : "gemini-3.5-flash-lite";
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
   let lastStatus = 0;
+  let useThinking = true;
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 18000);
+    const timer = setTimeout(() => controller.abort(), 15000);
     try {
       const upstream = await fetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json", "x-goog-api-key": key },
         body: JSON.stringify({
           contents: [{ role: "user", parts: [{ text: "Reply with OK only." }] }],
-          generationConfig: { maxOutputTokens: 8, thinkingConfig: { thinkingLevel: "MINIMAL" } }
+          generationConfig: useThinking ? { maxOutputTokens: 32, thinkingConfig: { thinkingLevel: "MINIMAL" } } : { maxOutputTokens: 32 }
         }),
         signal: controller.signal
       });
       if (upstream.ok) {
         const data = await upstream.json();
         const answer = data?.candidates?.[0]?.content?.parts?.map(part => part.text || "").join("").trim();
-        if (!answer) return respond(res, 502, { error: "Gemini tidak mengembalikan respons teks. Coba lagi." });
+        const reason = data?.candidates?.[0]?.finishReason;
+        if (!answer && reason !== "MAX_TOKENS") return respond(res, 502, { error: "Gemini tidak mengembalikan respons teks. Coba lagi." });
         return respond(res, 200, { ok: true, model, message: "Koneksi berhasil." });
       }
       lastStatus = upstream.status;
       const details = await upstream.json().catch(() => ({}));
+      const detailText = String(details?.error?.message || "");
+      if (lastStatus === 400 && useThinking && !/api key/i.test(detailText)) { useThinking = false; continue; }
       if (lastStatus === 400 || lastStatus === 401 || lastStatus === 403) {
         return respond(res, 502, { error: "Google menolak autentikasi atau permintaan. Periksa API key, pembatasan key, dan akses Gemini API." });
       }
