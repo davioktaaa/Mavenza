@@ -6,7 +6,7 @@ export const config = { api: { bodyParser: { sizeLimit: "5mb" } }, maxDuration: 
 // shared KV/Redis limiter because serverless instances do not share memory.
 const buckets = globalThis.__mavenzaOutpaintBuckets || (globalThis.__mavenzaOutpaintBuckets = new Map());
 const WINDOW_MS = 60_000;
-const LIMIT = 5;
+const LIMIT = 10;
 
 function json(res, status, body) {
   res.setHeader("Cache-Control", "no-store");
@@ -14,7 +14,7 @@ function json(res, status, body) {
 }
 function sameOrigin(req) {
   const origin = req.headers.origin;
-  if (!origin) return true; // non-browser clients are still limited and validated
+  if (!origin) return false; // non-browser clients are still limited and validated
   try {
     const u = new URL(origin);
     const host = String(req.headers["x-forwarded-host"] || req.headers.host || "").split(",")[0].trim().toLowerCase();
@@ -46,9 +46,11 @@ function decodeImage(data) {
 export default async function handler(req, res) {
   if (req.method !== "POST") { res.setHeader("Allow", "POST"); return json(res, 405, { error: "Method not allowed" }); }
   if (!sameOrigin(req)) return json(res, 403, { error: "Permintaan lintas situs ditolak." });
-  if (rateLimited(req)) return json(res, 429, { error: "Batas sementara tercapai (5 permintaan/menit per alamat IP pada instance ini). Coba lagi sebentar." });
+  if (rateLimited(req)) { res.setHeader("Retry-After", "60"); return json(res, 429, { error: "Batas penggunaan sementara tercapai. Tunggu sekitar satu menit sebelum mencoba lagi." }); }
   if (!process.env.FAL_KEY) return json(res, 503, { error: "AI belum dikonfigurasi. Tambahkan FAL_KEY di Vercel Environment Variables, lalu redeploy." });
   try {
+    const declaredLength = Number(req.headers["content-length"] || 0);
+    if (declaredLength > 5 * 1024 * 1024) return json(res, 413, { error: "Ukuran permintaan terlalu besar. Kompres foto dan coba lagi." });
     const body = req.body || {};
     if (typeof body.image !== "string") return json(res, 400, { error: "Foto tidak ditemukan." });
     const { raw, mime } = decodeImage(body.image);
@@ -59,6 +61,8 @@ export default async function handler(req, res) {
     const file = new File([raw], `mavenza-input.${ext}`, { type: mime });
     const image_url = await fal.storage.upload(file);
     const result = await fal.subscribe("fal-ai/image-apps-v2/outpaint", {
+      logs: false,
+      pollInterval: 3000,
       input: {
         image_url, expand_left: left, expand_right: right,
         expand_top: 0, expand_bottom: 0, zoom_out_percentage: 0,
@@ -68,10 +72,12 @@ export default async function handler(req, res) {
     });
     const url = result?.data?.images?.[0]?.url;
     if (typeof url !== "string" || !/^https:\/\//.test(url)) throw new Error("Model AI tidak mengembalikan hasil gambar yang valid.");
-    return json(res, 200, { image: url });
+    return json(res, 200, { image: url, requestId: result?.requestId || null });
   } catch (err) {
     const status = Number(err?.status);
-    if (status >= 400 && status < 500) return json(res, status, { error: err.message });
+    if (status === 429) { res.setHeader("Retry-After", "30"); return json(res, 429, { error: "Layanan AI sedang membatasi permintaan. Tunggu sebentar lalu coba lagi." }); }
+    if (status >= 400 && status < 500) return json(res, status, { error: err.message || "Permintaan AI tidak valid." });
+    if (err?.name === "AbortError" || /timeout|timed out/i.test(String(err?.message || ""))) return json(res, 504, { error: "Proses AI melewati batas waktu. Coba lagi atau gunakan mode latar blur." });
     console.error("MAVENZA outpaint failed", { name: err?.name || "Error", message: String(err?.message || "unknown").slice(0, 180) });
     return json(res, 502, { error: "Proses AI gagal. Periksa konfigurasi FAL_KEY, kuota, dan coba kembali." });
   }

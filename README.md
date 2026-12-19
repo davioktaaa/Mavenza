@@ -1,64 +1,43 @@
 # MAVENZA
 
-MAVENZA adalah aplikasi web untuk mengelola dan mengonversi berkas langsung dari browser. Aplikasi menyediakan beberapa alat dokumen dan gambar, penyimpanan lokal, serta fitur AI Outpainting opsional.
+MAVENZA adalah aplikasi web untuk mengolah dokumen, PDF, gambar, dan video langsung dari browser. Berkas kerja diproses di perangkat pengguna; fitur AI tertentu memakai endpoint serverless di Vercel.
 
-## Fitur
+## Menjalankan secara lokal
 
-- Konversi dan pengolahan dokumen.
-- Alat untuk mengolah gambar, termasuk Studio Foto.
-- Riwayat dan Vault yang disimpan di browser.
-- Instalasi sebagai Progressive Web App (PWA).
-- AI Outpainting melalui fal.ai (memerlukan konfigurasi API).
+```bash
+npm install
+npm run check
+npx vercel dev
+```
 
-## Teknologi
+Aplikasi menggunakan fungsi serverless Vercel pada folder `api/`. Untuk menguji endpoint tersebut secara lokal, jalankan melalui Vercel CLI (`vercel dev`), bukan server statis biasa.
 
-- HTML, CSS, dan JavaScript
-- Vercel Functions
-- `@fal-ai/client`
-- PDF.js, pdf-lib, jsPDF, JSZip, dan PptxGenJS melalui CDN
+## Deploy ke Vercel
 
-## Menjalankan proyek
+1. Impor repository ini ke Vercel.
+2. Pilih framework preset **Other**.
+3. Tambahkan environment variable yang dibutuhkan:
+   - `FAL_KEY` untuk fitur AI Outpainting.
+   - `GEMINI_API_KEY` untuk pemeriksaan koneksi Gemini.
+4. Deploy ulang setelah mengubah environment variable.
 
-Proyek ini dirancang untuk di-deploy ke Vercel.
+API key hanya dibaca oleh fungsi server. Jangan menaruh key di `index.html`, file konfigurasi publik, atau commit Git. Fitur non-AI tetap dapat digunakan tanpa kedua key tersebut. Gemini memakai model `gemini-3.5-flash-lite` untuk tes koneksi. Tes koneksi mencoba ulang gangguan sementara; kesalahan key, kuota, atau akses model tetap perlu diperbaiki di akun penyedia.
 
-1. Clone repository.
-2. Pasang dependensi:
+## Mengatur tampilan
 
-   ```bash
-   npm install
-   ```
+Buka **Pengaturan → Atur tampilan workspace** untuk:
+- Menyusun ulang bagian dasbor dengan tombol naik/turun.
+- Menyembunyikan atau menampilkan kembali bagian dasbor.
+- Mengatur urutan kartu alat dan menyembunyikan alat yang tidak digunakan.
+- Menambahkan bagian dasbor sendiri, lalu mengubah judul dan isinya langsung dari panel atau menghapusnya.
+- Menyimpan atau memulihkan susunan bawaan.
 
-3. Jalankan Vercel CLI untuk pengembangan lokal:
+Preferensi tampilan disimpan di penyimpanan lokal browser pada perangkat tersebut. Preferensi tidak otomatis berpindah ke perangkat lain.
 
-   ```bash
-   npx vercel dev
-   ```
+## Penyimpanan dan privasi
 
-Atur root directory ke folder proyek yang berisi `index.html`, `package.json`, dan `api/` jika repository memuat folder pembungkus.
+Vault, hasil tersimpan, dan riwayat menggunakan IndexedDB pada browser yang sedang dipakai. Data tidak otomatis tersinkron ke perangkat lain dan dapat terhapus jika data situs dibersihkan. Buat cadangan sebelum menghapus data browser.
 
-## Konfigurasi AI Outpainting
+## Pemeriksaan
 
-Fitur AI Outpainting memerlukan environment variable `FAL_KEY`.
-
-1. Buat API key melalui dashboard fal.ai.
-2. Tambahkan `FAL_KEY` pada **Vercel → Project Settings → Environment Variables**.
-3. Redeploy proyek.
-
-Jangan menyimpan API key di source code atau mengunggah file `.env` ke repository. Tanpa konfigurasi ini, fitur lain tetap dapat digunakan dan mode pemrosesan gambar lokal tetap tersedia.
-
-## Privasi dan batasan
-
-- Sebagian besar pemrosesan dilakukan di browser.
-- Vault dan riwayat disimpan di penyimpanan browser pada perangkat pengguna; data tersebut bukan sinkronisasi cloud.
-- AI Outpainting mengirim gambar ke fal.ai untuk diproses.
-- Endpoint Outpainting menerima gambar PNG, JPEG, atau WebP dengan batas payload gambar 3 MB.
-- Pembatasan permintaan saat ini bersifat per-instance dan bukan rate limiter terdistribusi.
-- Hasil konversi dapat berbeda dari tata letak dokumen sumber, bergantung pada format dan metode konversi.
-
-## Deployment
-
-Deploy folder proyek ke Vercel dengan framework preset **Other**. Pastikan folder yang dipilih sebagai root berisi `index.html`, `package.json`, `vercel.json`, dan direktori `api/`.
-
-## Catatan
-
-Sebelum digunakan secara luas, uji alur konversi, file berukuran besar, kompatibilitas browser, dan endpoint AI pada deployment Vercel yang sebenarnya.
+`npm run check` memeriksa JSON konfigurasi dan sintaks JavaScript secara lokal. Pemeriksaan ini bukan pengganti pengujian browser, uji integrasi layanan AI, atau audit keamanan sebelum produksi. Ketersediaan layanan eksternal, kuota, batas penggunaan akun, dan kapasitas Vercel tidak dapat dijamin oleh kode aplikasi; aplikasi menampilkan pesan kesalahan yang lebih jelas dan tidak menyimpan API key di browser.
