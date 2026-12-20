@@ -436,50 +436,55 @@ async function photoStudio(fs,o){
  im.close?.();c.width=c.height=1;return blob;
 }
 
-// ===== Portrait ke landscape tanpa crop =====
+// ===== Smart Extend lokal: perluas sisi, foto sumber tetap utuh =====
 async function portraitToLandscape(fs,o){
- const z=new JSZip(),W=1600,H=900,mode=o.sv||"blur";let last;
+ const z=new JSZip(),mode=o.sv||"smart";let last;
  for(let i=0;i<fs.length;i++){
-  chk();const file=fs[i],im=await bmp(file),c=document.createElement("canvas");c.width=W;c.height=H;let x=c.getContext("2d",{alpha:false});
-  if(mode==="smart"){
-   const ph=Math.min(im.height,2160),ps=ph/im.height,pw=Math.max(1,Math.round(im.width*ps)),targetW=Math.round(ph*16/9);
-   if(pw>=targetW)throw Error("Foto ini sudah selebar landscape 16:9. Gunakan foto portrait atau pilih mode blur.");
-   c.width=targetW;c.height=ph;x=c.getContext("2d",{alpha:false});
-   const left=Math.floor((targetW-pw)/2),right=left+pw;
-   // Lapisan cermin: foto dipantulkan bergantian ke kiri dan kanan sampai memenuhi 16:9.
-   const ext=document.createElement("canvas");ext.width=targetW;ext.height=ph;const ex=ext.getContext("2d",{alpha:false});
-   const tile=(xp,flip)=>{ex.save();ex.translate(xp+(flip?pw:0),0);ex.scale(flip?-1:1,1);ex.drawImage(im,0,0,pw,ph);ex.restore()};
-   for(let k=0,xp=left-pw;xp+pw>0;k++,xp-=pw)tile(xp,k%2===0);
-   for(let k=0,xp=right;xp<targetW;k++,xp+=pw)tile(xp,k%2===0);
-   x.imageSmoothingEnabled=true;x.imageSmoothingQuality="high";
-   // 1) dasar: cermin sangat blur agar warna dan cahaya menyatu
-   x.filter="blur("+Math.round(ph/40)+"px)";x.drawImage(ext,-40,-40,targetW+80,ph+80);x.filter="none";
-   // 2) dekat tepi foto: cermin lebih tajam, memudar ke arah luar
-   const near=document.createElement("canvas");near.width=targetW;near.height=ph;const nx=near.getContext("2d");
-   nx.filter="blur("+Math.max(2,Math.round(ph/200))+"px)";nx.drawImage(ext,-8,-8,targetW+16,ph+16);nx.filter="none";
-   const fade=Math.min(left,Math.round(ph*.22));nx.globalCompositeOperation="destination-in";
-   const g=nx.createLinearGradient(0,0,targetW,0),a=Math.max(0,(left-fade)/targetW),b=left/targetW,c2=right/targetW,d=Math.min(1,(right+fade)/targetW);
-   g.addColorStop(0,"rgba(0,0,0,0)");g.addColorStop(a,"rgba(0,0,0,0)");g.addColorStop(b,"#000");g.addColorStop(c2,"#000");g.addColorStop(d,"rgba(0,0,0,0)");g.addColorStop(1,"rgba(0,0,0,0)");
-   nx.fillStyle=g;nx.fillRect(0,0,targetW,ph);x.drawImage(near,0,0);
-   // 3) foto asli di tengah dengan tepi dilembutkan agar tidak ada garis sambungan
-   const mid=document.createElement("canvas");mid.width=pw;mid.height=ph;const mx=mid.getContext("2d");mx.drawImage(im,0,0,pw,ph);
-   const f=Math.min(40,pw/6),mg=mx.createLinearGradient(0,0,pw,0);mx.globalCompositeOperation="destination-in";
-   mg.addColorStop(0,"rgba(0,0,0,0)");mg.addColorStop(f/pw,"#000");mg.addColorStop(1-f/pw,"#000");mg.addColorStop(1,"rgba(0,0,0,0)");mx.fillStyle=mg;mx.fillRect(0,0,pw,ph);
-   x.drawImage(mid,left,0);
-   ext.width=ext.height=near.width=near.height=mid.width=mid.height=1;
+  chk();const file=fs[i],im=await bmp(file);
+  const sourceW=im.width,sourceH=im.height,targetRatio=16/9;
+  if(sourceW/sourceH>=targetRatio){
+   // Jangan crop foto yang sudah landscape. Simpan apa adanya.
+   const c=document.createElement("canvas");c.width=sourceW;c.height=sourceH;
+   const x=c.getContext("2d");x.drawImage(im,0,0);
+   last=await new Promise((ok,no)=>c.toBlob(b=>b?ok(b):no(Error("Gagal mengekspor foto.")),"image/png"));
+   c.width=c.height=1;im.close?.();o.note=`Foto sudah landscape (${sourceW}×${sourceH}px). Tidak ada bagian yang dipotong atau diubah.`;
+  }else if(mode==="smart"){
+   // Kanvas mempertahankan tinggi dan seluruh ukuran sumber; hanya menambah ruang kiri/kanan.
+   const H=sourceH,W=Math.ceil(H*targetRatio),left=Math.floor((W-sourceW)/2),right=left+sourceW;
+   if(W*H>40000000||W>16000)throw Error("Resolusi foto terlalu besar untuk diproses dengan aman di browser. Coba salinan beresolusi lebih kecil.");
+   const c=document.createElement("canvas");c.width=W;c.height=H;const x=c.getContext("2d",{alpha:false});
+   if(!x)throw Error("Browser tidak menyediakan Canvas 2D.");
+   x.imageSmoothingEnabled=false;
+   // Perluas sisi menggunakan refleksi lokal tanpa blur atau filter.
+   // Ini bukan generative AI; hasilnya gratis, offline, dan tidak mengirim foto.
+   const tile=(xp,flip)=>{
+    x.save();
+    if(flip){x.translate(xp+sourceW,0);x.scale(-1,1);x.drawImage(im,0,0)}
+    else x.drawImage(im,xp,0);
+    x.restore();
+   };
+   for(let xp=left-sourceW,flip=true;xp+sourceW>0;xp-=sourceW,flip=!flip)tile(xp,flip);
+   for(let xp=right,flip=true;xp<W;xp+=sourceW,flip=!flip)tile(xp,flip);
+   // Foto asli ditaruh paling akhir, tanpa filter, crop, scale, atau transparansi.
+   // Area sumber dipertahankan utuh di tengah; hanya area tambahan yang direfleksikan.
+   x.drawImage(im,left,0,sourceW,sourceH);
+   last=await new Promise((ok,no)=>c.toBlob(b=>b?ok(b):no(Error("Gagal membuat PNG. Coba kurangi resolusi foto.")),"image/png"));
+   ext.width=ext.height=detail.width=detail.height=c.width=c.height=1;
+   im.close?.();o.note=`Smart Extend lokal · ${W}×${H}px · foto asli ${sourceW}×${sourceH}px dipertahankan utuh di tengah · hanya sisi kiri/kanan yang dibuat.`;
   }else{
+   const W=1600,H=900,c=document.createElement("canvas");c.width=W;c.height=H;const x=c.getContext("2d");
    if(mode==="blur"){
-    const bg=document.createElement("canvas");bg.width=W;bg.height=H;const bx=bg.getContext("2d"),sc=Math.max(W/im.width,H/im.height);bx.drawImage(im,(W-im.width*sc)/2,(H-im.height*sc)/2,im.width*sc,im.height*sc);
-    x.save();x.filter="blur(34px) brightness(.68)";x.drawImage(bg,-36,-36,W+72,H+72);x.restore();
-    const shade=x.createLinearGradient(0,0,0,H);shade.addColorStop(0,"#0002");shade.addColorStop(1,"#0005");x.fillStyle=shade;x.fillRect(0,0,W,H);bg.width=bg.height=1;
+    const sc=Math.max(W/sourceW,H/sourceH);x.save();x.filter="blur(30px) brightness(.72)";x.drawImage(im,(W-sourceW*sc)/2,(H-sourceH*sc)/2,sourceW*sc,sourceH*sc);x.restore();
    }else{x.fillStyle=mode==="black"?"#111":"#fff";x.fillRect(0,0,W,H)}
-   const pad=52,scale=Math.min((W-pad*2)/im.width,(H-pad*2)/im.height),w=im.width*scale,h=im.height*scale;x.imageSmoothingEnabled=true;x.imageSmoothingQuality="high";x.drawImage(im,(W-w)/2,(H-h)/2,w,h);
+   const scale=Math.min((W-48)/sourceW,(H-48)/sourceH),w=sourceW*scale,h=sourceH*scale;
+   x.imageSmoothingEnabled=true;x.imageSmoothingQuality="high";x.drawImage(im,(W-w)/2,(H-h)/2,w,h);
+   last=await new Promise((ok,no)=>c.toBlob(b=>b?ok(b):no(Error("Gagal membuat gambar.")),"image/png"));c.width=c.height=1;im.close?.();
+   o.note="Mode latar: foto diperkecil agar muat di kanvas 16:9. Gunakan Smart Extend untuk mempertahankan ukuran sumber dan menambah sisi.";
   }
-  last=await new Promise((ok,no)=>c.toBlob(b=>b?ok(b):no(Error("Gagal membuat gambar")),"image/jpeg",.94));
-  if(fs.length>1)z.file(String(i+1).padStart(2,"0")+"_landscape_"+base(file.name)+".jpg",last);
-  prog((i+1)/fs.length*95,"Menyelesaikan foto "+(i+1)+" dari "+fs.length);im.close?.();c.width=c.height=1;await tick();
+  if(fs.length>1)z.file(String(i+1).padStart(2,"0")+"_landscape_"+base(file.name)+".png",last);
+  prog((i+1)/fs.length*95,"Memperluas foto "+(i+1)+" dari "+fs.length);await tick();
  }
- if(fs.length===1){o.ext="jpg";return last}o.ext="zip";return z.generateAsync({type:"blob"});
+ if(fs.length===1){o.ext="png";return last}o.ext="zip";return z.generateAsync({type:"blob"});
 }
 
 // ===== PowerPoint tools =====
@@ -548,7 +553,7 @@ const OPS=[
 {id:"p2j",s:"Halaman jadi gambar.",i:"🖼️",t:"PDF ke JPG",a:".pdf",x:"jpg",fn:p2j,sel:[["std","Kualitas standar"],["hi","Kualitas tinggi"]]},
 {id:"png2jpg",s:"Format lebih ringan.",i:"🔀",t:"PNG ke JPG",a:"image/*",m:1,min:1,x:"jpg",fn:png2jpg,h:"Latar transparan menjadi putih."},
 {id:"jpg2png",s:"Format tanpa kompresi lossy.",i:"🔀",t:"JPG ke PNG",a:"image/*",m:1,min:1,x:"png",fn:jpg2png},
-{id:"portrait_land",s:"Ubah foto portrait menjadi landscape 16:9 tanpa memotong bagian foto. Area kosong diperluas dengan latar blur atau warna polos.",i:"🖼️",t:"Portrait ke Landscape",a:"image/*",m:1,min:1,x:"jpg",fn:portraitToLandscape,sel:[["smart","Smart Extend gratis (tepi dicerminkan + diperhalus)"],["blur","Latar blur dari foto"],["white","Latar putih"],["black","Latar hitam"]],h:"Smart Extend memperluas sisi kiri/kanan langsung di browser: tepi foto dicerminkan, diperhalus, dan disambung mulus. Gratis tanpa batas, tanpa API key, dan foto tidak dikirim ke server mana pun."},
+{id:"portrait_land",s:"Perluas foto portrait ke landscape 16:9 tanpa crop. Foto sumber tetap utuh di tengah.",i:"🖼️",t:"Portrait ke Landscape",a:"image/*",m:1,min:1,x:"png",fn:portraitToLandscape,sel:[["smart","Smart Extend lokal · gratis tanpa batas"],["blur","Latar blur (foto diperkecil)"],["white","Latar putih (foto diperkecil)"],["black","Latar hitam (foto diperkecil)"]],h:`<b>Smart Extend lokal:</b> gratis tanpa batas, tanpa API key, dan foto tidak diunggah. Area tengah ditaruh kembali dari file sumber tanpa crop, filter, resize, atau transparansi; hanya sisi kiri dan kanan yang dibuat dari pola tepi foto. <b>Catatan jujur:</b> ini bukan AI generatif dan tidak dapat menciptakan objek/detail baru yang benar-benar memahami adegan. Hasil sisi dapat memiliki pola pantulan pada latar yang rumit. Ekspor PNG.`},
 {id:"img_rs",s:"Ubah dimensi, rasio terjaga.",i:"📐",t:"Ubah Ukuran Gambar",a:"image/*",x:"jpg",fn:img_rs,tp:"Lebar (px), mis. 1200",sel:[[".9","Kualitas tinggi"],[".75","Seimbang"],[".55","Hemat"]]},
 {id:"photo_studio",s:"Edit foto langsung di browser. File asli tidak ditimpa.",i:"🎨",t:"Studio Foto",a:"image/*",m:0,x:"jpg",fn:photoStudio,studio:1,h:"Atur crop dalam persen, rotasi, pencerminan, cahaya, kontras, dan format ekspor. Pemrosesan lokal; tidak mengunggah foto."},
 {id:"c_pdf",s:"Persempit berkas, tanpa saksi.",i:"📕",t:"Kompres PDF",a:".pdf",c:1,x:"pdf",fn:c_pdf,h:"Ringan: rapikan struktur. Sedang/Kuat atau target: halaman jadi gambar (teks tidak bisa diseleksi)."},
@@ -636,7 +641,7 @@ async function resultPreview(){
  const stage=document.createElement("div");stage.className="preview-stage";box.append(stage);
  const mime=R.blob?.type||"";const url=URL.createObjectURL(R.blob);R.previewUrl=url;
  if(/^image\/(png|jpeg|webp|gif)$/.test(mime)||/^(png|jpe?g|webp|gif)$/.test(ext)){
-  const img=document.createElement("img");img.alt="Pratinjau hasil "+R.name;img.src=url;stage.append(img);
+  const img=document.createElement("img");img.alt="Pratinjau hasil "+R.name;img.loading="eager";img.onerror=()=>{stage.textContent="Gambar tidak dapat ditampilkan sebagai pratinjau. Berkas hasil tetap tersedia."};img.src=url;stage.append(img);
   if(["png","jpg","jpeg","webp"].includes(ext)){
    const controls=document.createElement("div");controls.className="preview-controls";
    controls.innerHTML='<label>Rotasi <select id="editRotation"><option value="0">Asli</option><option value="90">90° kanan</option><option value="180">180°</option><option value="270">90° kiri</option></select></label><label>Cahaya <input id="editBrightness" type="range" min="50" max="160" value="100"></label><label>Kontras <input id="editContrast" type="range" min="50" max="160" value="100"></label><button class="btn o" id="editImageReset" type="button">Reset</button><button class="btn pk" id="editImageApply" type="button">Terapkan edit</button>';
@@ -662,12 +667,17 @@ let previewGeneration=0;
 function showR(){const generation=++previewGeneration,current=R;const p=$("res");if(R?.previewUrl){URL.revokeObjectURL(R.previewUrl);R.previewUrl=null}if(!R){p.style.display="none";return}p.style.display="block";p.textContent="";
  const add=(t,tg,c)=>{const e=document.createElement(tg||"div");e.textContent=t;if(c)e.className=c;p.append(e)},btn=(t,c,f)=>{const b=document.createElement("button");b.className="btn "+c;b.textContent=t;b.onclick=f;return b};
  add("✅ "+R.name,"b");add(kb(R.before)+" → "+kb(R.after)+(R.after<R.before?" · hemat "+Math.round(100-R.after*100/R.before)+"%":R.after>R.before?" · lebih besar dari aslinya":""));p.lastChild.classList.add("order-meta");
- add("⏱ "+(Number(R.dur||0)/1000).toFixed(1)+" dtk · "+(R.val||"Berkas siap"),"small");if(R.note)add("ℹ️ "+R.note,"small");resultPreview().then(el=>{if(generation===previewGeneration&&R===current&&el)p.insertBefore(el,p.querySelector("#pdfOrder")||p.querySelector(".small:last-of-type")?.nextSibling||null)}).catch(()=>{});if(R.orderSource&&R.orderCount>0){const ed=document.createElement("div");ed.id="pdfOrder";ed.className="order-editor";p.append(ed);renderPdfOrder()}add("Berkas asli tetap aman. MAVENZA membuat salinan terpisah.","small");
+ add("⏱ "+(Number(R.dur||0)/1000).toFixed(1)+" dtk · "+(R.val||"Berkas siap"),"small");if(R.note)add("ℹ️ "+R.note,"small");
+ // Area review dibuat langsung agar pengguna selalu melihat pratinjau sebelum memilih tindakan.
+ if(R.orderSource&&R.orderCount>0){const ed=document.createElement("div");ed.id="pdfOrder";ed.className="order-editor";p.append(ed);renderPdfOrder()}
+ const review=document.createElement("div");review.className="result-preview";review.id="resultReviewLoading";review.innerHTML='<h4>Pratinjau hasil</h4><div class="preview-stage" role="status">Menyiapkan pratinjau…</div>';p.append(review);
+ add("Berkas asli tetap aman. Tidak ada unduhan otomatis — periksa hasilnya terlebih dahulu, lalu pilih Simpan hasil jika sudah sesuai.","small");
  const row=document.createElement("div");row.className="row";row.append(btn("⬇️ Simpan hasil","pk",()=>save(R.name,R.blob)));
  if(R.orig)row.append(btn("Unduh asli","o",()=>save(R.orig.name,R.orig)));
  row.append(btn(R.vaultId?"Perbarui Vault":"Ke Vault","o",async()=>{try{if(R.vaultId){const saved=await dbGet("files",R.vaultId);if(!saved)throw Error("Berkas Vault tidak ditemukan");saved.name=R.name;saved.type=R.blob.type;saved.size=R.blob.size;saved.blob=R.blob;await dbPut("files",saved)}else{R.vaultId=await dbAdd("files",{name:R.name,type:R.blob.type,size:R.blob.size,ts:Date.now(),fav:false,blob:R.blob})}toast("Vault diperbarui") }catch(e){toast("Gagal menyimpan ke Vault")}}));
  try{const f=new File([R.blob],R.name,{type:R.blob.type||"application/octet-stream"});if(navigator.canShare&&navigator.canShare({files:[f]}))row.append(btn("Bagikan","o",()=>navigator.share({files:[f]}).catch(()=>{})))}catch(e){}
- row.append(btn("Tutup","o",()=>{const fromVault=!!R.vaultId;R=null;showR();if(fromVault)vaultR()}));p.append(row)}
+ row.append(btn("Tutup","o",()=>{const fromVault=!!R.vaultId;R=null;showR();if(fromVault)vaultR()}));p.append(row);
+ resultPreview().then(el=>{const placeholder=$("resultReviewLoading");if(generation===previewGeneration&&R===current&&placeholder){if(el)placeholder.replaceWith(el);else placeholder.querySelector(".preview-stage").textContent="Pratinjau tidak tersedia untuk format ini. Hasil tetap aman dan belum diunduh."}}).catch(()=>{const placeholder=$("resultReviewLoading");if(generation===previewGeneration&&R===current&&placeholder)placeholder.querySelector(".preview-stage").textContent="Pratinjau gagal dimuat. Hasil tetap aman dan belum diunduh."})}
 async function run(id,btn){const o=OPS.find(x=>x.id===id),fs=[...$("f_"+id).files];
  if(!fs.length)return toast("Pilih file dulu");if(o.min&&fs.length<o.min)return toast("Pilih minimal "+o.min+" file");if(fs.find(f=>!f.size))return toast("Ada file kosong");
  if(val("s_"+id)==="nama")fs.sort((a,b)=>a.name.localeCompare(b.name,undefined,{numeric:true}));

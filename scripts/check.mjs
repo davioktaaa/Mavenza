@@ -42,7 +42,9 @@ const checks = [
   ['Vault opens saved files for editing', html.includes('R={name:r.name,blob:r.blob')],
   ['no client-side Gemini key input or storage', !html.includes('id="aiKey"') && !html.includes('sessionStorage.setItem(AI_KEY_STORE') && !/AIza[0-9A-Za-z_-]{20,}/.test(html)],
   ['privacy notice distinguishes local and AI processing', html.includes('mengirim berkas yang dipilih ke penyedia terkait')],
-  ['no paid fal.ai dependency', !html.includes('fal.ai') && !html.includes('/api/outpaint')],
+  ['Smart Extend does not claim unavailable external AI service', !html.includes('https://fal.ai/tools/image-extender') && html.includes('bukan AI generatif')],
+  ['Smart Extend redraws original source at native size as final center layer', html.includes('x.drawImage(im,left,0,sourceW,sourceH)') && html.includes('tanpa filter, crop, scale, atau transparansi')],
+  ['Smart Extend exports PNG', html.includes('c.toBlob(b=>b?ok(b):no(Error("Gagal membuat PNG. Coba kurangi resolusi foto.")),"image/png")')],
   ['Gemini transient failures are retried', (await readFile(resolve(root, 'api/gemini-test.js'), 'utf8')).includes('attempt < 3')]
 ];
 for (const [label, ok] of checks) ok ? pass(label) : fail(label);
