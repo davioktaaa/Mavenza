@@ -432,8 +432,92 @@ async function photoStudio(fs,o){
  x.drawImage(im,sx,sy,sw,sh,-sw*scale/2,-sh*scale/2,sw*scale,sh*scale);x.restore();
  const fmt=o.fmt||"image/jpeg",ext=fmt==="image/png"?"png":fmt==="image/webp"?"webp":"jpg",quality=Math.max(.55,Math.min(.98,(Number(o.qual)||92)/100));
  const blob=await new Promise((ok,no)=>c.toBlob(b=>b?ok(b):no(Error("Gagal mengekspor gambar. Coba PNG atau kurangi resolusi.")),fmt,quality));
- if(!blob)throw Error("Browser gagal membuat hasil foto.");o.ext=ext;o.note=`${W}×${H}px · rotasi ${rot}° · crop diterapkan · sumber asli tidak ditimpa`;
+ if(!blob||!blob.size)throw Error("Browser gagal membuat hasil foto.");o.ext=blob.type===fmt?ext:extFromMime(blob.type);if(blob.type!==fmt)console.warn("[MAVENZA] Format "+fmt+" tidak didukung browser; hasil diekspor sebagai "+blob.type);o.note=`${W}×${H}px · rotasi ${rot}° · crop diterapkan · sumber asli tidak ditimpa`;
  im.close?.();c.width=c.height=1;return blob;
+}
+
+
+// ===== Util: MIME -> ekstensi (dipakai agar nama file selalu cocok dengan isi blob) =====
+function extFromMime(m){m=String(m||"").toLowerCase();return m==="image/png"?"png":m==="image/webp"?"webp":(m==="image/jpeg"||m==="image/jpg")?"jpg":"png"}
+function blobToBase64(b){return new Promise((ok,no)=>{const r=new FileReader();r.onload=()=>ok(String(r.result).split(",")[1]||"");r.onerror=()=>no(Error("Gagal membaca gambar."));r.readAsDataURL(b)})}
+function base64ToBlob(b64,type){const bin=atob(b64),u=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)u[i]=bin.charCodeAt(i);return new Blob([u],{type:type||"image/png"})}
+
+// ===== Langkah B: kirim kanvas ke endpoint AI (server membaca GEMINI_API_KEY) =====
+async function outpaintViaAI(blob){
+ const ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),58000);
+ try{
+  const r=await fetch("/api/outpaint",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({image:await blobToBase64(blob),mimeType:blob.type||"image/jpeg"}),signal:ctl.signal});
+  const d=await r.json().catch(()=>({}));
+  if(!r.ok||!d.image)throw Error(d.error||("Layanan AI gagal (HTTP "+r.status+")."));
+  return base64ToBlob(d.image,d.mimeType);
+ }catch(e){if(e&&e.name==="AbortError")throw Error("Layanan AI melewati batas waktu.");throw e}
+ finally{clearTimeout(timer)}
+}
+
+// Isi sisi kiri/kanan dengan pantulan lokal (dipakai sebagai cadangan jika AI gagal / tidak selaras).
+function reflectSides(x,im,W,left,right){
+ const sw=im.width,tile=(xp,flip)=>{x.save();if(flip){x.translate(xp+sw,0);x.scale(-1,1);x.drawImage(im,0,0)}else x.drawImage(im,xp,0);x.restore()};
+ x.imageSmoothingEnabled=false;
+ for(let xp=left-sw,f=true;xp+sw>0;xp-=sw,f=!f)tile(xp,f);
+ for(let xp=right,f=true;xp<W;xp+=sw,f=!f)tile(xp,f);
+}
+
+// Selisih rata-rata RGB antara strip tepi foto asli dan strip AI di posisi yang sama.
+// Nilai besar = AI menggeser/mengubah skala isi, sehingga sambungan akan terlihat.
+function seamDiff(aiCanvas,im,left,strip){
+ const H=im.height,s=Math.max(2,Math.min(strip,Math.floor(im.width/4))),t=document.createElement("canvas");t.width=s*2;t.height=H;
+ const tx=t.getContext("2d",{willReadFrequently:true});let total=0,n=0;
+ for(const [sx,ax] of [[0,left],[im.width-s,left+im.width-s]]){
+  tx.clearRect(0,0,t.width,t.height);tx.drawImage(im,sx,0,s,H,0,0,s,H);tx.drawImage(aiCanvas,ax,0,s,H,s,0,s,H);
+  const a=tx.getImageData(0,0,s,H).data,b=tx.getImageData(s,0,s,H).data;
+  for(let i=0;i<a.length;i+=16){total+=Math.abs(a[i]-b[i])+Math.abs(a[i+1]-b[i+1])+Math.abs(a[i+2]-b[i+2]);n+=3}
+ }
+ t.width=t.height=1;return n?total/n:0;
+}
+
+// ===== Langkah C: layering final. Piksel foto asli digambar ulang di atas hasil AI.
+// Hanya F piksel di tepi kiri/kanan foto yang di-feather; seluruh bagian dalam = 100% piksel asli. =====
+function compositeOriginalOverAI(x,im,left,feather){
+ const sw=im.width,sh=im.height,F=Math.max(1,Math.min(feather,Math.floor(sw/4)));
+ const layer=document.createElement("canvas");layer.width=sw;layer.height=sh;
+ const lx=layer.getContext("2d");lx.imageSmoothingEnabled=false;lx.drawImage(im,0,0);
+ lx.globalCompositeOperation="destination-in";
+ const g=lx.createLinearGradient(0,0,sw,0);
+ g.addColorStop(0,"rgba(0,0,0,0)");g.addColorStop(F/sw,"rgba(0,0,0,1)");g.addColorStop(1-F/sw,"rgba(0,0,0,1)");g.addColorStop(1,"rgba(0,0,0,0)");
+ lx.fillStyle=g;lx.fillRect(0,0,sw,sh);
+ x.save();x.imageSmoothingEnabled=false;x.globalCompositeOperation="source-over";x.globalAlpha=1;x.drawImage(layer,left,0);x.restore();
+ layer.width=layer.height=1;
+}
+
+// Alur penuh AI Outpainting. Mengembalikan {blob,note}.
+async function aiOutpaintOne(im,o){
+ const sourceW=im.width,sourceH=im.height,H=sourceH,W=Math.ceil(H*16/9),left=Math.floor((W-sourceW)/2),right=left+sourceW;
+ if(W*H>40000000||W>16000)throw Error("Resolusi foto terlalu besar untuk diproses dengan aman di browser. Coba salinan beresolusi lebih kecil.");
+ // Langkah A: kanvas 16:9, foto asli utuh di tengah (tanpa crop/resize/filter), sisi diberi penanda magenta.
+ const c=document.createElement("canvas");c.width=W;c.height=H;const x=c.getContext("2d",{alpha:false});
+ if(!x)throw Error("Browser tidak menyediakan Canvas 2D.");
+ x.fillStyle="#ff00ff";x.fillRect(0,0,W,H);x.imageSmoothingEnabled=false;x.drawImage(im,left,0,sourceW,sourceH);
+ let fallback="";
+ try{
+  // Versi kecil untuk dikirim (batas body Vercel 4.5 MB); hasil final tetap memakai piksel asli.
+  const sc=Math.min(1,1280/W),sw=Math.max(16,Math.round(W*sc)),sh=Math.max(9,Math.round(H*sc)),s=document.createElement("canvas");s.width=sw;s.height=sh;
+  const sx=s.getContext("2d");sx.imageSmoothingQuality="high";sx.drawImage(c,0,0,sw,sh);
+  const sent=await new Promise((ok,no)=>s.toBlob(b=>b?ok(b):no(Error("Gagal menyiapkan kanvas untuk AI.")),"image/jpeg",.9));s.width=s.height=1;
+  const aiBlob=await outpaintViaAI(sent),ai=await bmp(aiBlob);
+  x.imageSmoothingEnabled=true;x.imageSmoothingQuality="high";x.drawImage(ai,0,0,W,H);ai.close?.();
+  const diff=seamDiff(c,im,left,24);
+  if(diff>45){console.warn("[MAVENZA] Hasil AI tidak selaras dengan foto asli (selisih tepi "+diff.toFixed(1)+"). Memakai Smart Extend lokal.");throw Error("Hasil AI tidak selaras dengan foto asli")}
+ }catch(e){
+  console.error("[MAVENZA] AI Outpaint gagal, memakai Smart Extend lokal:",e);
+  fallback=" · AI tidak dipakai ("+(e&&e.message||"gagal")+"), sisi diisi Smart Extend lokal";
+  x.fillStyle="#000";x.fillRect(0,0,W,H);reflectSides(x,im,W,left,right);
+ }
+ // Langkah C: gambar ulang foto asli di tengah dengan feather tipis (8–16 px) hanya di sambungan.
+ const feather=Math.max(8,Math.min(16,Math.round(sourceW*.012)));
+ compositeOriginalOverAI(x,im,left,feather);
+ const blob=await new Promise((ok,no)=>c.toBlob(b=>b?ok(b):no(Error("Gagal membuat PNG. Coba kurangi resolusi foto.")),"image/png"));
+ c.width=c.height=1;
+ return{blob,note:(fallback?"Smart Extend lokal":"AI Outpaint")+` · ${W}×${H}px · foto asli ${sourceW}×${sourceH}px dikomposit ulang di tengah (feather ${feather}px hanya di sambungan)`+fallback};
 }
 
 // ===== Smart Extend lokal: perluas sisi, foto sumber tetap utuh =====
@@ -448,6 +532,8 @@ async function portraitToLandscape(fs,o){
    const x=c.getContext("2d");x.drawImage(im,0,0);
    last=await new Promise((ok,no)=>c.toBlob(b=>b?ok(b):no(Error("Gagal mengekspor foto.")),"image/png"));
    c.width=c.height=1;im.close?.();o.note=`Foto sudah landscape (${sourceW}×${sourceH}px). Tidak ada bagian yang dipotong atau diubah.`;
+  }else if(mode==="ai"){
+   const r=await aiOutpaintOne(im,o);last=r.blob;im.close?.();o.note=r.note;
   }else if(mode==="smart"){
    // Kanvas mempertahankan tinggi dan seluruh ukuran sumber; hanya menambah ruang kiri/kanan.
    const H=sourceH,W=Math.ceil(H*targetRatio),left=Math.floor((W-sourceW)/2),right=left+sourceW;
@@ -469,7 +555,7 @@ async function portraitToLandscape(fs,o){
    // Area sumber dipertahankan utuh di tengah; hanya area tambahan yang direfleksikan.
    x.drawImage(im,left,0,sourceW,sourceH);
    last=await new Promise((ok,no)=>c.toBlob(b=>b?ok(b):no(Error("Gagal membuat PNG. Coba kurangi resolusi foto.")),"image/png"));
-   ext.width=ext.height=detail.width=detail.height=c.width=c.height=1;
+   c.width=c.height=1;
    im.close?.();o.note=`Smart Extend lokal · ${W}×${H}px · foto asli ${sourceW}×${sourceH}px dipertahankan utuh di tengah · hanya sisi kiri/kanan yang dibuat.`;
   }else{
    const W=1600,H=900,c=document.createElement("canvas");c.width=W;c.height=H;const x=c.getContext("2d");
@@ -481,10 +567,10 @@ async function portraitToLandscape(fs,o){
    last=await new Promise((ok,no)=>c.toBlob(b=>b?ok(b):no(Error("Gagal membuat gambar.")),"image/png"));c.width=c.height=1;im.close?.();
    o.note="Mode latar: foto diperkecil agar muat di kanvas 16:9. Gunakan Smart Extend untuk mempertahankan ukuran sumber dan menambah sisi.";
   }
-  if(fs.length>1)z.file(String(i+1).padStart(2,"0")+"_landscape_"+base(file.name)+".png",last);
+  const ext=extFromMime(last.type);if(fs.length>1)z.file(String(i+1).padStart(2,"0")+"_landscape_"+base(file.name)+"."+ext,last);
   prog((i+1)/fs.length*95,"Memperluas foto "+(i+1)+" dari "+fs.length);await tick();
  }
- if(fs.length===1){o.ext="png";return last}o.ext="zip";return z.generateAsync({type:"blob"});
+ if(fs.length===1){o.ext=extFromMime(last.type);return last}o.ext="zip";return z.generateAsync({type:"blob"});
 }
 
 // ===== PowerPoint tools =====
@@ -553,7 +639,7 @@ const OPS=[
 {id:"p2j",s:"Halaman jadi gambar.",i:"🖼️",t:"PDF ke JPG",a:".pdf",x:"jpg",fn:p2j,sel:[["std","Kualitas standar"],["hi","Kualitas tinggi"]]},
 {id:"png2jpg",s:"Format lebih ringan.",i:"🔀",t:"PNG ke JPG",a:"image/*",m:1,min:1,x:"jpg",fn:png2jpg,h:"Latar transparan menjadi putih."},
 {id:"jpg2png",s:"Format tanpa kompresi lossy.",i:"🔀",t:"JPG ke PNG",a:"image/*",m:1,min:1,x:"png",fn:jpg2png},
-{id:"portrait_land",s:"Perluas foto portrait ke landscape 16:9 tanpa crop. Foto sumber tetap utuh di tengah.",i:"🖼️",t:"Portrait ke Landscape",a:"image/*",m:1,min:1,x:"png",fn:portraitToLandscape,sel:[["smart","Smart Extend lokal · gratis tanpa batas"],["blur","Latar blur (foto diperkecil)"],["white","Latar putih (foto diperkecil)"],["black","Latar hitam (foto diperkecil)"]],h:`<b>Smart Extend lokal:</b> gratis tanpa batas, tanpa API key, dan foto tidak diunggah. Area tengah ditaruh kembali dari file sumber tanpa crop, filter, resize, atau transparansi; hanya sisi kiri dan kanan yang dibuat dari pola tepi foto. <b>Catatan jujur:</b> ini bukan AI generatif dan tidak dapat menciptakan objek/detail baru yang benar-benar memahami adegan. Hasil sisi dapat memiliki pola pantulan pada latar yang rumit. Ekspor PNG.`},
+{id:"portrait_land",s:"Perluas foto portrait ke landscape 16:9 tanpa crop. Foto sumber tetap utuh di tengah.",i:"🖼️",t:"Portrait ke Landscape",a:"image/*",m:1,min:1,x:"png",fn:portraitToLandscape,sel:[["ai","AI Outpaint (kiri/kanan diisi Gemini, foto asli dikomposit ulang) — mengirim foto ke server"],["smart","Smart Extend lokal · gratis tanpa batas"],["blur","Latar blur (foto diperkecil)"],["white","Latar putih (foto diperkecil)"],["black","Latar hitam (foto diperkecil)"]],h:`<b>Smart Extend lokal:</b> gratis tanpa batas, tanpa API key, dan foto tidak diunggah. Area tengah ditaruh kembali dari file sumber tanpa crop, filter, resize, atau transparansi; hanya sisi kiri dan kanan yang dibuat dari pola tepi foto. <b>Catatan jujur:</b> ini bukan AI generatif dan tidak dapat menciptakan objek/detail baru yang benar-benar memahami adegan. Hasil sisi dapat memiliki pola pantulan pada latar yang rumit. Ekspor PNG.`},
 {id:"img_rs",s:"Ubah dimensi, rasio terjaga.",i:"📐",t:"Ubah Ukuran Gambar",a:"image/*",x:"jpg",fn:img_rs,tp:"Lebar (px), mis. 1200",sel:[[".9","Kualitas tinggi"],[".75","Seimbang"],[".55","Hemat"]]},
 {id:"photo_studio",s:"Edit foto langsung di browser. File asli tidak ditimpa.",i:"🎨",t:"Studio Foto",a:"image/*",m:0,x:"jpg",fn:photoStudio,studio:1,h:"Atur crop dalam persen, rotasi, pencerminan, cahaya, kontras, dan format ekspor. Pemrosesan lokal; tidak mengunggah foto."},
 {id:"c_pdf",s:"Persempit berkas, tanpa saksi.",i:"📕",t:"Kompres PDF",a:".pdf",c:1,x:"pdf",fn:c_pdf,h:"Ringan: rapikan struktur. Sedang/Kuat atau target: halaman jadi gambar (teks tidak bisa diseleksi)."},
@@ -635,21 +721,30 @@ async function applyPdfOrder(){
  }catch(e){const st=$("orderStatus");if(st)st.textContent='Gagal menerapkan perubahan: '+String(e.message||e)}finally{orderBusy=false}
 }
 function resultExt(){const name=String(R?.name||"");return name.includes(".")?name.split(".").pop().toLowerCase():""}
-async function resultPreview(){
+async function resultPreview(generation){
  if(!R)return;const ext=resultExt(),box=document.createElement("section");box.className="result-preview";box.id="resultPreview";
  const title=document.createElement("h4");title.textContent="Pratinjau berkas";box.append(title);
  const stage=document.createElement("div");stage.className="preview-stage";box.append(stage);
- const mime=R.blob?.type||"";const url=URL.createObjectURL(R.blob);R.previewUrl=url;
+ const mime=R.blob?.type||"";const url=URL.createObjectURL(R.blob);const isImg=/^image\/(png|jpeg|webp|gif)$/.test(mime)||/^(png|jpe?g|webp|gif)$/.test(ext);
+ // URL gambar dilepas sesudah <img> selesai dimuat/gagal; URL video/audio dilepas saat pratinjau diganti/ditutup (showR).
+ if(isImg)R.previewUrl=null;else R.previewUrl=url;
+ const stale=()=>generation!==undefined&&generation!==previewGeneration;
  if(/^image\/(png|jpeg|webp|gif)$/.test(mime)||/^(png|jpe?g|webp|gif)$/.test(ext)){
-  const img=document.createElement("img");img.alt="Pratinjau hasil "+R.name;img.loading="eager";img.onerror=()=>{stage.textContent="Gambar tidak dapat ditampilkan sebagai pratinjau. Berkas hasil tetap tersedia."};img.src=url;stage.append(img);
+  const img=document.createElement("img"),info={name:R.name,mime,size:R.blob?.size};img.alt="Pratinjau hasil "+R.name;img.loading="eager";
+  img.onload=()=>URL.revokeObjectURL(url);
+  img.onerror=()=>{console.error("[MAVENZA] <img> gagal memuat blob pratinjau.",info,"Kemungkinan: blob kosong/rusak, MIME tidak cocok dengan isi, atau CSP memblokir blob: pada img-src.");URL.revokeObjectURL(url);stage.textContent="Gambar tidak dapat ditampilkan sebagai pratinjau. Berkas hasil tetap tersedia."};
+  if(!R.blob||!R.blob.size)console.error("[MAVENZA] Blob pratinjau kosong.",info);
+  img.src=url;stage.append(img);
   if(["png","jpg","jpeg","webp"].includes(ext)){
    const controls=document.createElement("div");controls.className="preview-controls";
    controls.innerHTML='<label>Rotasi <select id="editRotation"><option value="0">Asli</option><option value="90">90° kanan</option><option value="180">180°</option><option value="270">90° kiri</option></select></label><label>Cahaya <input id="editBrightness" type="range" min="50" max="160" value="100"></label><label>Kontras <input id="editContrast" type="range" min="50" max="160" value="100"></label><button class="btn o" id="editImageReset" type="button">Reset</button><button class="btn pk" id="editImageApply" type="button">Terapkan edit</button>';
    box.append(controls);const help=document.createElement("p");help.className="preview-help";help.textContent="Edit langsung pada hasil. Berkas asli tetap tidak berubah; perubahan diterapkan ke salinan hasil.";box.append(help);
-   const update=()=>{img.style.filter=`brightness(${$("editBrightness").value}%) contrast(${$("editContrast").value}%)`;img.style.transform=`rotate(${$("editRotation").value}deg)`};
-   ["editRotation","editBrightness","editContrast"].forEach(id=>$(id).addEventListener("input",update));
-   $("editImageReset").onclick=()=>{$("editRotation").value="0";$ ("editBrightness").value="100";$ ("editContrast").value="100";update()};
-   $("editImageApply").onclick=async()=>{const b=$("editImageApply");b.disabled=true;try{const source=await bmp(R.blob),rot=Number($("editRotation").value),swap=rot%180!==0,w=swap?source.height:source.width,h=swap?source.width:source.height,scale=Math.min(1,Math.sqrt(40000000/(w*h))),c=document.createElement("canvas");c.width=Math.max(1,Math.round(w*scale));c.height=Math.max(1,Math.round(h*scale));const x=c.getContext("2d");x.filter=`brightness(${$("editBrightness").value}%) contrast(${$("editContrast").value}%)`;x.translate(c.width/2,c.height/2);x.rotate(rot*Math.PI/180);x.drawImage(source,-source.width*scale/2,-source.height*scale/2,source.width*scale,source.height*scale);const type=mime.startsWith("image/")?mime:"image/jpeg",blob=await new Promise((ok,no)=>c.toBlob(v=>v?ok(v):no(Error("Gagal mengekspor hasil edit.")),type,.94));if(!blob)throw Error("Hasil edit kosong.");R.blob=blob;R.after=blob.size;R.val=`Gambar diedit · ${c.width}×${c.height}px`;if(R.outId)await dbPut("outs",{id:R.outId,blob:R.blob,name:R.name}).catch(()=>{});if(R.vaultId){const v=await dbGet("files",R.vaultId);if(v){v.blob=R.blob;v.size=R.blob.size;v.type=R.blob.type;await dbPut("files",v)}}source.close?.();c.width=c.height=1;showR();toast("Perubahan gambar diterapkan") }catch(e){toast(e.message||"Edit gagal")}finally{b.disabled=false}};
+   // PENTING: box belum dipasang ke document, jadi document.getElementById ($) mengembalikan null di sini.
+   const q=id=>controls.querySelector("#"+id);
+   const update=()=>{img.style.filter=`brightness(${q("editBrightness").value}%) contrast(${q("editContrast").value}%)`;img.style.transform=`rotate(${q("editRotation").value}deg)`};
+   ["editRotation","editBrightness","editContrast"].forEach(id=>q(id).addEventListener("input",update));
+   q("editImageReset").onclick=()=>{q("editRotation").value="0";q("editBrightness").value="100";q("editContrast").value="100";update()};
+   q("editImageApply").onclick=async()=>{const b=q("editImageApply");b.disabled=true;try{const source=await bmp(R.blob),rot=Number(q("editRotation").value),swap=rot%180!==0,w=swap?source.height:source.width,h=swap?source.width:source.height,scale=Math.min(1,Math.sqrt(40000000/(w*h))),c=document.createElement("canvas");c.width=Math.max(1,Math.round(w*scale));c.height=Math.max(1,Math.round(h*scale));const x=c.getContext("2d");x.filter=`brightness(${q("editBrightness").value}%) contrast(${q("editContrast").value}%)`;x.translate(c.width/2,c.height/2);x.rotate(rot*Math.PI/180);x.drawImage(source,-source.width*scale/2,-source.height*scale/2,source.width*scale,source.height*scale);const type=ext==="png"?"image/png":ext==="webp"?"image/webp":"image/jpeg",blob=await new Promise((ok,no)=>c.toBlob(v=>v?ok(v):no(Error("Gagal mengekspor hasil edit.")),type,.94));if(!blob||!blob.size)throw Error("Hasil edit kosong.");if(blob.type!==type){console.warn("[MAVENZA] Browser tidak mendukung "+type+", hasil diekspor sebagai "+blob.type);R.name=R.name.replace(/\.[^.]+$/,"")+"."+extFromMime(blob.type)}R.blob=blob;R.after=blob.size;R.val=`Gambar diedit · ${c.width}×${c.height}px`;if(R.outId)await dbPut("outs",{id:R.outId,blob:R.blob,name:R.name}).catch(()=>{});if(R.vaultId){const v=await dbGet("files",R.vaultId);if(v){v.blob=R.blob;v.size=R.blob.size;v.type=R.blob.type;await dbPut("files",v)}}source.close?.();c.width=c.height=1;showR();toast("Perubahan gambar diterapkan") }catch(e){console.error("[MAVENZA] Edit gambar gagal:",e);toast(e.message||"Edit gagal")}finally{b.disabled=false}};
   }
  }else if(ext==="pdf"||mime==="application/pdf"){
   const canvas=document.createElement("canvas");canvas.setAttribute("aria-label","Pratinjau halaman pertama PDF");stage.append(canvas);pdfOpen(await rd(R.blob,"ArrayBuffer")).then(async pdf=>{const page=await pdf.getPage(1),vp=page.getViewport({scale:Math.min(1.35,Math.max(.55,innerWidth/760))});canvas.width=Math.ceil(vp.width);canvas.height=Math.ceil(vp.height);await page.render({canvasContext:canvas.getContext("2d"),viewport:vp}).promise}).catch(()=>{stage.textContent="Pratinjau PDF tidak dapat dimuat. Berkas tetap dapat diunduh."});
@@ -660,7 +755,8 @@ async function resultPreview(){
  }else{
   stage.innerHTML='<div style="text-align:center;padding:24px"><div style="font-size:42px">📄</div><b></b><p class="preview-help">Format ini belum memiliki editor visual di browser. Berkas tetap dapat diunduh atau dibuka dengan aplikasi yang sesuai.</p></div>';stage.querySelector("b").textContent=R.name;
  }
- const rename=document.createElement("div");rename.className="preview-controls";rename.innerHTML='<input id="resultName" type="text" maxlength="150" aria-label="Nama berkas" placeholder="Nama berkas">';const saveName=document.createElement("button");saveName.className="btn o";saveName.type="button";saveName.textContent="Ubah nama";saveName.onclick=async()=>{const v=$("resultName").value.trim().replace(/[\\/:*?"<>|]/g,"_").replace(/[. ]+$/ ,"");if(!v)return toast("Nama berkas tidak boleh kosong");const ext=resultExt(),base=v.replace(/\.[^.]+$/ ,"");R.name=(base||"hasil")+(ext?"."+ext:"");if(R.outId)await dbPut("outs",{id:R.outId,blob:R.blob,name:R.name}).catch(()=>{});if(R.vaultId){const f=await dbGet("files",R.vaultId);if(f){f.name=R.name;await dbPut("files",f)}}showR();toast("Nama berkas diperbarui")};rename.append(saveName);box.append(rename);$("resultName").value=R.name;
+ const rename=document.createElement("div");rename.className="preview-controls";rename.innerHTML='<input id="resultName" type="text" maxlength="150" aria-label="Nama berkas" placeholder="Nama berkas">';const saveName=document.createElement("button");saveName.className="btn o";saveName.type="button";saveName.textContent="Ubah nama";saveName.onclick=async()=>{const v=$("resultName").value.trim().replace(/[\\/:*?"<>|]/g,"_").replace(/[. ]+$/ ,"");if(!v)return toast("Nama berkas tidak boleh kosong");const ext=resultExt(),base=v.replace(/\.[^.]+$/ ,"");R.name=(base||"hasil")+(ext?"."+ext:"");if(R.outId)await dbPut("outs",{id:R.outId,blob:R.blob,name:R.name}).catch(()=>{});if(R.vaultId){const f=await dbGet("files",R.vaultId);if(f){f.name=R.name;await dbPut("files",f)}}showR();toast("Nama berkas diperbarui")};rename.append(saveName);box.append(rename);rename.querySelector("#resultName").value=R.name;
+ if(stale()){if(isImg)URL.revokeObjectURL(url);else if(R&&R.previewUrl===url){URL.revokeObjectURL(url);R.previewUrl=null}return null}
  return box;
 }
 let previewGeneration=0;
@@ -677,7 +773,7 @@ function showR(){const generation=++previewGeneration,current=R;const p=$("res")
  row.append(btn(R.vaultId?"Perbarui Vault":"Ke Vault","o",async()=>{try{if(R.vaultId){const saved=await dbGet("files",R.vaultId);if(!saved)throw Error("Berkas Vault tidak ditemukan");saved.name=R.name;saved.type=R.blob.type;saved.size=R.blob.size;saved.blob=R.blob;await dbPut("files",saved)}else{R.vaultId=await dbAdd("files",{name:R.name,type:R.blob.type,size:R.blob.size,ts:Date.now(),fav:false,blob:R.blob})}toast("Vault diperbarui") }catch(e){toast("Gagal menyimpan ke Vault")}}));
  try{const f=new File([R.blob],R.name,{type:R.blob.type||"application/octet-stream"});if(navigator.canShare&&navigator.canShare({files:[f]}))row.append(btn("Bagikan","o",()=>navigator.share({files:[f]}).catch(()=>{})))}catch(e){}
  row.append(btn("Tutup","o",()=>{const fromVault=!!R.vaultId;R=null;showR();if(fromVault)vaultR()}));p.append(row);
- resultPreview().then(el=>{const placeholder=$("resultReviewLoading");if(generation===previewGeneration&&R===current&&placeholder){if(el)placeholder.replaceWith(el);else placeholder.querySelector(".preview-stage").textContent="Pratinjau tidak tersedia untuk format ini. Hasil tetap aman dan belum diunduh."}}).catch(()=>{const placeholder=$("resultReviewLoading");if(generation===previewGeneration&&R===current&&placeholder)placeholder.querySelector(".preview-stage").textContent="Pratinjau gagal dimuat. Hasil tetap aman dan belum diunduh."})}
+ resultPreview(generation).then(el=>{const placeholder=$("resultReviewLoading");if(generation===previewGeneration&&R===current&&placeholder){if(el)placeholder.replaceWith(el);else placeholder.querySelector(".preview-stage").textContent="Pratinjau tidak tersedia untuk format ini. Hasil tetap aman dan belum diunduh."}}).catch(err=>{console.error("[MAVENZA] Pratinjau gagal dimuat:",err,{name:current?.name,type:current?.blob?.type,size:current?.blob?.size});const placeholder=$("resultReviewLoading");if(generation===previewGeneration&&R===current&&placeholder)placeholder.querySelector(".preview-stage").textContent="Pratinjau gagal dimuat. Hasil tetap aman dan belum diunduh. (Detail: "+(err&&err.message||err)+")"})}
 async function run(id,btn){const o=OPS.find(x=>x.id===id),fs=[...$("f_"+id).files];
  if(!fs.length)return toast("Pilih file dulu");if(o.min&&fs.length<o.min)return toast("Pilih minimal "+o.min+" file");if(fs.find(f=>!f.size))return toast("Ada file kosong");
  if(val("s_"+id)==="nama")fs.sort((a,b)=>a.name.localeCompare(b.name,undefined,{numeric:true}));

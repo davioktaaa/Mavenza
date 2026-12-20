@@ -1,61 +1,98 @@
-import { fal } from "@fal-ai/client";
+// Endpoint Outpainting: menerima kanvas 16:9 (foto di tengah, sisi kiri/kanan kosong),
+// meminta Gemini mengisi HANYA sisi kosong, lalu mengembalikan gambar.
+// Foto asli TIDAK dipakai dari hasil ini: browser menempelkan ulang piksel asli di atasnya.
+export const config = { maxDuration: 60 };
 
-export const config = { api: { bodyParser: { sizeLimit: "5mb" } }, maxDuration: 120 };
-const buckets = globalThis.__mavenzaOutpaintBuckets || (globalThis.__mavenzaOutpaintBuckets = new Map());
-const WINDOW_MS = 60_000;
-const LIMIT = 8;
-function json(res, status, body) { res.setHeader("Cache-Control", "no-store"); return res.status(status).json(body); }
-function sameOrigin(req) {
+// Model gambar bisa diganti lewat env tanpa mengubah kode. Pembuatan gambar Gemini
+// membutuhkan project dengan billing aktif (bukan tier gratis).
+const DEFAULT_MODEL = "gemini-3.1-flash-image";
+const ALLOWED_MIME = new Set(["image/jpeg", "image/png", "image/webp"]);
+const MAX_B64_CHARS = 3_400_000; // ~2.5 MB biner; batas body Vercel Functions 4.5 MB
+
+const PROMPT = [
+  "This is a 16:9 landscape canvas. The center contains a real photograph. The left and right bands are solid magenta (#FF00FF) placeholders.",
+  "Seamlessly extend only the left and right background edges to match the room lighting, floor tiles, and perspective. Do not alter the center subject.",
+  "Replace every magenta pixel with a natural continuation of the photo's background. Keep the exact same canvas size and framing.",
+  "Do not move, resize, retouch, restyle, crop or redraw the central photograph, its people, faces, clothing or objects. Do not add new people, text, borders or watermarks."
+].join(" ");
+
+function respond(res, status, payload) {
+  res.setHeader("Cache-Control", "no-store");
+  res.setHeader("Content-Type", "application/json; charset=utf-8");
+  return res.status(status).json(payload);
+}
+
+function isSameOrigin(req) {
   const origin = req.headers.origin;
   if (!origin) return false;
-  try { const u = new URL(origin); const host = String(req.headers["x-forwarded-host"] || req.headers.host || "").split(",")[0].trim().toLowerCase(); return u.host.toLowerCase() === host && (u.protocol === "https:" || u.hostname === "localhost"); } catch { return false; }
-}
-function rateLimited(req) {
-  const ip = String(req.headers["x-vercel-forwarded-for"] || req.headers["x-real-ip"] || req.socket?.remoteAddress || "unknown").split(",")[0].trim().slice(0, 80);
-  const now = Date.now(); let b = buckets.get(ip); if (!b || now - b.start >= WINDOW_MS) b = { start: now, count: 0 };
-  b.count += 1; buckets.set(ip, b); if (buckets.size > 2000) for (const [k, v] of buckets) if (now - v.start > WINDOW_MS) buckets.delete(k); return b.count > LIMIT;
-}
-function validateImage(data) {
-  const m = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/]+={0,2})$/.exec(data);
-  if (!m) throw Object.assign(new Error("Gunakan gambar JPG, PNG, atau WebP yang valid."), { status: 400 });
-  const raw = Buffer.from(m[2], "base64"); if (!raw.length || raw.length > 3 * 1024 * 1024) throw Object.assign(new Error("Ukuran foto maksimal 3 MB untuk proses AI."), { status: 413 });
-  const png = raw.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10])); const jpg = raw[0] === 0xff && raw[1] === 0xd8 && raw[2] === 0xff; const webp = raw.subarray(0, 4).toString() === "RIFF" && raw.subarray(8, 12).toString() === "WEBP";
-  if (!(png || jpg || webp)) throw Object.assign(new Error("Isi foto tidak cocok dengan format file."), { status: 400 });
-}
-function providerMessage(err) {
-  const status = Number(err?.status || err?.statusCode || err?.response?.status || 0); const detail = String(err?.message || "").replace(/https?:\/\/\S+/g, "").slice(0, 180);
-  if (status === 401) return { status: 502, message: "FAL_KEY ditolak. Periksa API Key fal.ai pada Vercel lalu redeploy." };
-  if (status === 403) return { status: 502, message: "Akun fal.ai tidak memiliki izin untuk model ini. Periksa akses akun dan pengaturan billing." };
-  if (status === 402) return { status: 402, message: "Saldo atau kredit fal.ai tidak mencukupi. Isi saldo sebelum mencoba lagi." };
-  if (status === 422) return { status: 422, message: "fal.ai menolak foto atau parameter. Coba foto JPG/PNG/WebP lain dengan resolusi yang memadai." };
-  if (status === 429) return { status: 429, message: "Layanan AI sedang membatasi permintaan. Tunggu sebentar lalu coba lagi." };
-  if (status >= 500) return { status: 503, message: "Layanan fal.ai sedang mengalami gangguan. Foto asli tetap aman; coba lagi beberapa saat." };
-  return { status: 502, message: detail && !/api.?key|authorization|credential/i.test(detail) ? `Proses fal.ai gagal: ${detail}` : "Proses fal.ai gagal. Periksa FAL_KEY, akses model, dan saldo akun." };
-}
-export default async function handler(req, res) {
-  if (req.method !== "POST") { res.setHeader("Allow", "POST"); return json(res, 405, { error: "Method not allowed" }); }
-  if (!sameOrigin(req)) return json(res, 403, { error: "Permintaan lintas situs ditolak. Muat ulang MAVENZA lalu coba lagi." });
-  if (rateLimited(req)) { res.setHeader("Retry-After", "60"); return json(res, 429, { error: "Batas penggunaan sementara tercapai. Tunggu satu menit sebelum mencoba lagi." }); }
-  if (!process.env.FAL_KEY) return json(res, 503, { error: "FAL_KEY belum diatur. Tambahkan FAL_KEY di Vercel → Settings → Environment Variables, lalu redeploy." });
   try {
-    if (Number(req.headers["content-length"] || 0) > 5 * 1024 * 1024) return json(res, 413, { error: "Permintaan terlalu besar. Gunakan foto maksimal 3 MB." });
-    const body = req.body || {}; if (typeof body.image !== "string") return json(res, 400, { error: "Foto tidak ditemukan. Pilih ulang foto yang akan diproses." });
-    validateImage(body.image);
-    const left = Number(body.expand_left), right = Number(body.expand_right);
-    if (!Number.isInteger(left) || !Number.isInteger(right) || left < 0 || right < 0 || left > 700 || right > 700 || left + right === 0) return json(res, 400, { error: "Ukuran perluasan tidak valid. Pilih foto portrait yang belum berformat landscape." });
-    fal.config({ credentials: process.env.FAL_KEY });
-    // The model accepts data URIs. Skip a separate fal storage upload to reduce failure points.
-    const result = await fal.subscribe("fal-ai/image-apps-v2/outpaint", { logs: false, pollInterval: 3000, input: {
-      image_url: body.image, expand_left: left, expand_right: right, expand_top: 0, expand_bottom: 0,
-      zoom_out_percentage: 0,
-      prompt: "Extend only the empty left and right background areas. Match lighting, shadows, color, grain, depth of field, perspective and environment. Continue the background naturally. Do not redraw or alter the original subject.",
-      num_images: 1, output_format: "png", enable_safety_checker: true
-    }});
-    const url = result?.data?.images?.[0]?.url; if (typeof url !== "string" || !url.startsWith("https://")) throw new Error("Model tidak mengembalikan URL gambar hasil yang valid.");
-    return json(res, 200, { image: url, requestId: result?.requestId || null });
-  } catch (err) {
-    const mapped = providerMessage(err); if (mapped.status === 429) res.setHeader("Retry-After", "30");
-    console.error("MAVENZA outpaint error", { status: err?.status || err?.statusCode || null, message: String(err?.message || "unknown").slice(0, 180) });
-    return json(res, mapped.status, { error: mapped.message });
+    const target = new URL(origin);
+    const host = String(req.headers["x-forwarded-host"] || req.headers.host || "").split(",")[0].trim().toLowerCase();
+    return target.host.toLowerCase() === host && (target.protocol === "https:" || target.hostname === "localhost");
+  } catch { return false; }
+}
+
+async function callGemini(endpoint, key, body, signal) {
+  return fetch(endpoint, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-goog-api-key": key },
+    body: JSON.stringify(body),
+    signal
+  });
+}
+
+export default async function handler(req, res) {
+  if (req.method !== "POST") {
+    res.setHeader("Allow", "POST");
+    return respond(res, 405, { error: "Method not allowed." });
+  }
+  if (!isSameOrigin(req)) return respond(res, 403, { error: "Permintaan lintas situs ditolak." });
+
+  const key = process.env.GEMINI_API_KEY;
+  if (!key) return respond(res, 503, { error: "GEMINI_API_KEY belum diatur pada Environment Variables Vercel." });
+
+  const image = typeof req.body?.image === "string" ? req.body.image : "";
+  const mimeType = typeof req.body?.mimeType === "string" ? req.body.mimeType : "";
+  if (!image || !ALLOWED_MIME.has(mimeType) || !/^[A-Za-z0-9+/=]+$/.test(image)) {
+    return respond(res, 400, { error: "Gambar tidak valid. Gunakan JPEG, PNG, atau WebP." });
+  }
+  if (image.length > MAX_B64_CHARS) {
+    return respond(res, 413, { error: "Gambar terlalu besar untuk dikirim ke AI. Perkecil kanvas lalu coba lagi." });
+  }
+
+  const model = (process.env.GEMINI_IMAGE_MODEL || DEFAULT_MODEL).replace(/[^a-zA-Z0-9._-]/g, "");
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+  const contents = [{ role: "user", parts: [{ text: PROMPT }, { inlineData: { mimeType, data: image } }] }];
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 55000);
+  try {
+    let upstream = await callGemini(endpoint, key, {
+      contents,
+      generationConfig: { responseModalities: ["TEXT", "IMAGE"], imageConfig: { aspectRatio: "16:9" } }
+    }, controller.signal);
+    // Sebagian model menolak imageConfig: ulangi tanpa itu.
+    if (upstream.status === 400) {
+      upstream = await callGemini(endpoint, key, { contents, generationConfig: { responseModalities: ["TEXT", "IMAGE"] } }, controller.signal);
+    }
+    if (!upstream.ok) {
+      const details = await upstream.json().catch(() => ({}));
+      const msg = String(details?.error?.message || "");
+      console.error("MAVENZA outpaint failed", { status: upstream.status, model, message: msg.slice(0, 200) });
+      if (upstream.status === 429) return respond(res, 429, { error: "Kuota Gemini habis, atau tier gratis tidak mencakup pembuatan gambar. Aktifkan billing di Google AI Studio." });
+      if (upstream.status === 401 || upstream.status === 403) return respond(res, 502, { error: "Google menolak permintaan. Periksa API key dan pastikan billing aktif untuk model gambar." });
+      if (upstream.status === 404) return respond(res, 502, { error: `Model gambar "${model}" tidak tersedia untuk project ini. Atur GEMINI_IMAGE_MODEL.` });
+      return respond(res, 502, { error: "Layanan Gemini gambar sedang bermasalah. Coba lagi beberapa saat." });
+    }
+    const data = await upstream.json();
+    const parts = data?.candidates?.[0]?.content?.parts || [];
+    const out = parts.map(p => p.inlineData || p.inline_data).find(d => d && d.data);
+    if (!out) return respond(res, 502, { error: "Gemini tidak mengembalikan gambar (kemungkinan ditolak filter keamanan)." });
+    return respond(res, 200, { ok: true, model, mimeType: out.mimeType || out.mime_type || "image/png", image: out.data });
+  } catch (error) {
+    if (error?.name === "AbortError") return respond(res, 504, { error: "Gemini melewati batas waktu. Coba lagi." });
+    console.error("MAVENZA outpaint network error", { name: error?.name || "Error" });
+    return respond(res, 502, { error: "Koneksi server ke Google Gemini gagal." });
+  } finally {
+    clearTimeout(timer);
   }
 }

@@ -12,7 +12,7 @@ for (const file of ['package.json', 'vercel.json', 'manifest.webmanifest']) {
   catch (e) { fail(`${file} valid JSON`, e.message); }
 }
 
-for (const file of ['api/gemini-test.js']) {
+for (const file of ['api/gemini-test.js', 'api/outpaint.js']) {
   const result = spawnSync(process.execPath, ['--check', resolve(root, file)], { encoding: 'utf8' });
   if (result.status === 0) pass(`${file} syntax`); else fail(`${file} syntax`, result.stderr || result.stdout);
 }
@@ -30,6 +30,10 @@ for (let i = 0; i < inlineScripts.length; i++) {
 }
 
 const checks = [
+  ['Portrait ke Landscape tidak memakai ext/detail tak terdeklarasi', !html.includes('ext.width=ext.height=detail.width')],
+  ['Pratinjau gambar memakai querySelector pada elemen yang belum masuk DOM', html.includes('controls.querySelector("#"+id)') && html.includes('rename.querySelector("#resultName")')],
+  ['Pratinjau gagal mencatat console.error', html.includes('[MAVENZA] Pratinjau gagal dimuat:')],
+  ['AI Outpaint menempelkan ulang foto asli dengan feather', html.includes('compositeOriginalOverAI') && html.includes('/api/outpaint')],
   ['no browser-side Gemini API key field', !/id="aiKey"/.test(html)],
   ['Gemini check uses server endpoint', html.includes('/api/gemini-test')],
   ['output preview and editor are present', html.includes('resultPreview') && html.includes('resultTextEditor')],
