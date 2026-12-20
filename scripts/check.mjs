@@ -33,7 +33,8 @@ const checks = [
   ['Portrait ke Landscape tidak memakai ext/detail tak terdeklarasi', !html.includes('ext.width=ext.height=detail.width')],
   ['Pratinjau gambar memakai querySelector pada elemen yang belum masuk DOM', html.includes('controls.querySelector("#"+id)') && html.includes('rename.querySelector("#resultName")')],
   ['Pratinjau gagal mencatat console.error', html.includes('[MAVENZA] Pratinjau gagal dimuat:')],
-  ['AI Outpaint menempelkan ulang foto asli dengan feather', html.includes('compositeOriginalOverAI') && html.includes('/api/outpaint')],
+  ['AI Outpaint memakai imageCanvas+maskCanvas dan menempel ulang foto asli', html.includes('maskCanvas') && html.includes('/api/outpaint') && html.includes('x.drawImage(im,left,0,sourceW,sourceH)')],
+  ['tidak ada kode mirror/pantulan', !/reflectSides|seamDiff|Smart Extend/.test(html)],
   ['no browser-side Gemini API key field', !/id="aiKey"/.test(html)],
   ['Gemini check uses server endpoint', html.includes('/api/gemini-test')],
   ['output preview and editor are present', html.includes('resultPreview') && html.includes('resultTextEditor')],
@@ -46,9 +47,6 @@ const checks = [
   ['Vault opens saved files for editing', html.includes('R={name:r.name,blob:r.blob')],
   ['no client-side Gemini key input or storage', !html.includes('id="aiKey"') && !html.includes('sessionStorage.setItem(AI_KEY_STORE') && !/AIza[0-9A-Za-z_-]{20,}/.test(html)],
   ['privacy notice distinguishes local and AI processing', html.includes('mengirim berkas yang dipilih ke penyedia terkait')],
-  ['Smart Extend does not claim unavailable external AI service', !html.includes('https://fal.ai/tools/image-extender') && html.includes('bukan AI generatif')],
-  ['Smart Extend redraws original source at native size as final center layer', html.includes('x.drawImage(im,left,0,sourceW,sourceH)') && html.includes('tanpa filter, crop, scale, atau transparansi')],
-  ['Smart Extend exports PNG', html.includes('c.toBlob(b=>b?ok(b):no(Error("Gagal membuat PNG. Coba kurangi resolusi foto.")),"image/png")')],
   ['Gemini transient failures are retried', (await readFile(resolve(root, 'api/gemini-test.js'), 'utf8')).includes('attempt < 3')]
 ];
 for (const [label, ok] of checks) ok ? pass(label) : fail(label);

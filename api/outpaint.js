@@ -1,20 +1,20 @@
-// Endpoint Outpainting: menerima kanvas 16:9 (foto di tengah, sisi kiri/kanan kosong),
-// meminta Gemini mengisi HANYA sisi kosong, lalu mengembalikan gambar.
-// Foto asli TIDAK dipakai dari hasil ini: browser menempelkan ulang piksel asli di atasnya.
+// AI Inpainting/Outpainting (gaya Canva Magic Expand).
+// Menerima: { image: <PNG base64>, mask: <PNG base64> }  (mask: HITAM = dikunci, PUTIH = diisi AI)
+// Mengembalikan: { ok:true, mimeType, image:<base64> }
+//
+// CATATAN PENTING: model diffusers/stable-diffusion-xl-1.0-inpainting-0.1 TIDAK dideploy di
+// Hugging Face Inference API (model card: "inference: false"). Satu-satunya jalur HF adalah
+// memanggil Gradio Space yang menjalankan model itu. Env yang dipakai:
+//   HF_TOKEN       (wajib)  token Hugging Face (Settings > Access Tokens, role "read")
+//   HF_SPACE_URL   (wajib)  mis. https://NAMAKAMU-sdxl-inpaint-api.hf.space
+//   HF_SPACE_API   (opsional, default "predict")  api_name endpoint Gradio
+//   HF_SPACE_SECRET(opsional) dikirim sebagai argumen pertama jika Space memintanya
 export const config = { maxDuration: 60 };
 
-// Model gambar bisa diganti lewat env tanpa mengubah kode. Pembuatan gambar Gemini
-// membutuhkan project dengan billing aktif (bukan tier gratis).
-const DEFAULT_MODEL = "gemini-3.1-flash-image";
-const ALLOWED_MIME = new Set(["image/jpeg", "image/png", "image/webp"]);
-const MAX_B64_CHARS = 3_400_000; // ~2.5 MB biner; batas body Vercel Functions 4.5 MB
-
-const PROMPT = [
-  "This is a 16:9 landscape canvas. The center contains a real photograph. The left and right bands are solid magenta (#FF00FF) placeholders.",
-  "Seamlessly extend only the left and right background edges to match the room lighting, floor tiles, and perspective. Do not alter the center subject.",
-  "Replace every magenta pixel with a natural continuation of the photo's background. Keep the exact same canvas size and framing.",
-  "Do not move, resize, retouch, restyle, crop or redraw the central photograph, its people, faces, clothing or objects. Do not add new people, text, borders or watermarks."
-].join(" ");
+const PROMPT = "seamless natural extension of the room background, walls, floor, lighting, realistic photo, no people, no duplicate objects";
+const NEGATIVE = "people, face, baby, body, duplicated object, blurry, distorted, mirror";
+const B64 = /^[A-Za-z0-9+/=]+$/;
+const MAX_B64_CHARS = 2_000_000; // masing-masing; total body Vercel maksimal 4.5 MB
 
 function respond(res, status, payload) {
   res.setHeader("Cache-Control", "no-store");
@@ -26,73 +26,79 @@ function isSameOrigin(req) {
   const origin = req.headers.origin;
   if (!origin) return false;
   try {
-    const target = new URL(origin);
+    const t = new URL(origin);
     const host = String(req.headers["x-forwarded-host"] || req.headers.host || "").split(",")[0].trim().toLowerCase();
-    return target.host.toLowerCase() === host && (target.protocol === "https:" || target.hostname === "localhost");
+    return t.host.toLowerCase() === host && (t.protocol === "https:" || t.hostname === "localhost");
   } catch { return false; }
 }
 
-async function callGemini(endpoint, key, body, signal) {
-  return fetch(endpoint, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "x-goog-api-key": key },
-    body: JSON.stringify(body),
-    signal
-  });
+// Protokol REST Gradio: POST /call/{api} -> event_id, lalu GET /call/{api}/{event_id} (SSE).
+async function callGradio(base, api, data, token, signal) {
+  const headers = { "Content-Type": "application/json", Authorization: `Bearer ${token}` };
+  let prefix = "/gradio_api"; // Gradio 5; Gradio 4 memakai tanpa prefix
+  let start = await fetch(`${base}${prefix}/call/${api}`, { method: "POST", headers, body: JSON.stringify({ data }), signal });
+  if (start.status === 404) {
+    prefix = "";
+    start = await fetch(`${base}/call/${api}`, { method: "POST", headers, body: JSON.stringify({ data }), signal });
+  }
+  if (!start.ok) throw Object.assign(new Error("start"), { status: start.status, body: (await start.text().catch(() => "")).slice(0, 200) });
+  const { event_id } = await start.json();
+  if (!event_id) throw Object.assign(new Error("no_event"), { status: 502 });
+  const stream = await fetch(`${base}${prefix}/call/${api}/${event_id}`, { headers: { Authorization: `Bearer ${token}` }, signal });
+  const text = await stream.text();
+  let event = "", out = null;
+  for (const line of text.split("\n")) {
+    if (line.startsWith("event:")) event = line.slice(6).trim();
+    else if (line.startsWith("data:") && event === "complete") out = JSON.parse(line.slice(5).trim());
+    else if (line.startsWith("data:") && event === "error") throw Object.assign(new Error("space_error"), { status: 502, body: line.slice(5, 205) });
+  }
+  if (!out) throw Object.assign(new Error("empty"), { status: 502 });
+  return out;
+}
+
+// Hasil Space bisa berupa string base64/data-URI, atau objek file {url}/{path}.
+async function extractImage(first, base, token, signal) {
+  if (typeof first === "string") {
+    const m = first.match(/^data:(image\/[a-z+]+);base64,(.+)$/i);
+    return m ? { mimeType: m[1], image: m[2] } : { mimeType: "image/png", image: first };
+  }
+  const url = first?.url || (first?.path ? `${base}/gradio_api/file=${first.path}` : "");
+  if (!url) return null;
+  const r = await fetch(url, { headers: { Authorization: `Bearer ${token}` }, signal });
+  if (!r.ok) return null;
+  return { mimeType: r.headers.get("content-type") || "image/png", image: Buffer.from(await r.arrayBuffer()).toString("base64") };
 }
 
 export default async function handler(req, res) {
-  if (req.method !== "POST") {
-    res.setHeader("Allow", "POST");
-    return respond(res, 405, { error: "Method not allowed." });
-  }
+  if (req.method !== "POST") { res.setHeader("Allow", "POST"); return respond(res, 405, { error: "Method not allowed." }); }
   if (!isSameOrigin(req)) return respond(res, 403, { error: "Permintaan lintas situs ditolak." });
 
-  const key = process.env.GEMINI_API_KEY;
-  if (!key) return respond(res, 503, { error: "GEMINI_API_KEY belum diatur pada Environment Variables Vercel." });
+  const token = process.env.HF_TOKEN, space = (process.env.HF_SPACE_URL || "").replace(/\/+$/, "");
+  if (!token || !space) return respond(res, 503, { error: "HF_TOKEN dan HF_SPACE_URL belum diatur di Environment Variables Vercel." });
+  if (!/^https:\/\/[a-z0-9-]+\.hf\.space$/i.test(space)) return respond(res, 503, { error: "HF_SPACE_URL harus berbentuk https://nama-space.hf.space." });
 
-  const image = typeof req.body?.image === "string" ? req.body.image : "";
-  const mimeType = typeof req.body?.mimeType === "string" ? req.body.mimeType : "";
-  if (!image || !ALLOWED_MIME.has(mimeType) || !/^[A-Za-z0-9+/=]+$/.test(image)) {
-    return respond(res, 400, { error: "Gambar tidak valid. Gunakan JPEG, PNG, atau WebP." });
-  }
-  if (image.length > MAX_B64_CHARS) {
-    return respond(res, 413, { error: "Gambar terlalu besar untuk dikirim ke AI. Perkecil kanvas lalu coba lagi." });
-  }
+  const { image, mask } = req.body || {};
+  if (typeof image !== "string" || typeof mask !== "string" || !B64.test(image) || !B64.test(mask)) return respond(res, 400, { error: "Gambar atau mask tidak valid (harus PNG base64)." });
+  if (image.length > MAX_B64_CHARS || mask.length > MAX_B64_CHARS) return respond(res, 413, { error: "Kanvas terlalu besar untuk dikirim ke AI." });
 
-  const model = (process.env.GEMINI_IMAGE_MODEL || DEFAULT_MODEL).replace(/[^a-zA-Z0-9._-]/g, "");
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
-  const contents = [{ role: "user", parts: [{ text: PROMPT }, { inlineData: { mimeType, data: image } }] }];
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 55000);
+  const api = String(process.env.HF_SPACE_API || "predict").replace(/[^a-zA-Z0-9_-]/g, "");
+  const data = [
+    process.env.HF_SPACE_SECRET || "",
+    `data:image/png;base64,${image}`, `data:image/png;base64,${mask}`,
+    PROMPT, NEGATIVE, 7.5, 20, 0.99, "EulerDiscreteScheduler"
+  ];
+  const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 55000);
   try {
-    let upstream = await callGemini(endpoint, key, {
-      contents,
-      generationConfig: { responseModalities: ["TEXT", "IMAGE"], imageConfig: { aspectRatio: "16:9" } }
-    }, controller.signal);
-    // Sebagian model menolak imageConfig: ulangi tanpa itu.
-    if (upstream.status === 400) {
-      upstream = await callGemini(endpoint, key, { contents, generationConfig: { responseModalities: ["TEXT", "IMAGE"] } }, controller.signal);
-    }
-    if (!upstream.ok) {
-      const details = await upstream.json().catch(() => ({}));
-      const msg = String(details?.error?.message || "");
-      console.error("MAVENZA outpaint failed", { status: upstream.status, model, message: msg.slice(0, 200) });
-      if (upstream.status === 429) return respond(res, 429, { error: "Kuota Gemini habis, atau tier gratis tidak mencakup pembuatan gambar. Aktifkan billing di Google AI Studio." });
-      if (upstream.status === 401 || upstream.status === 403) return respond(res, 502, { error: "Google menolak permintaan. Periksa API key dan pastikan billing aktif untuk model gambar." });
-      if (upstream.status === 404) return respond(res, 502, { error: `Model gambar "${model}" tidak tersedia untuk project ini. Atur GEMINI_IMAGE_MODEL.` });
-      return respond(res, 502, { error: "Layanan Gemini gambar sedang bermasalah. Coba lagi beberapa saat." });
-    }
-    const data = await upstream.json();
-    const parts = data?.candidates?.[0]?.content?.parts || [];
-    const out = parts.map(p => p.inlineData || p.inline_data).find(d => d && d.data);
-    if (!out) return respond(res, 502, { error: "Gemini tidak mengembalikan gambar (kemungkinan ditolak filter keamanan)." });
-    return respond(res, 200, { ok: true, model, mimeType: out.mimeType || out.mime_type || "image/png", image: out.data });
-  } catch (error) {
-    if (error?.name === "AbortError") return respond(res, 504, { error: "Gemini melewati batas waktu. Coba lagi." });
-    console.error("MAVENZA outpaint network error", { name: error?.name || "Error" });
-    return respond(res, 502, { error: "Koneksi server ke Google Gemini gagal." });
-  } finally {
-    clearTimeout(timer);
-  }
+    const result = await callGradio(space, api, data, token, ctl.signal);
+    const out = await extractImage(result[0], space, token, ctl.signal);
+    if (!out) return respond(res, 502, { error: "Space tidak mengembalikan gambar. Periksa HF_SPACE_API dan format output Space." });
+    return respond(res, 200, { ok: true, ...out });
+  } catch (e) {
+    if (e?.name === "AbortError") return respond(res, 504, { error: "Space Hugging Face melewati batas waktu (mungkin antre atau GPU sedang tidur). Coba lagi." });
+    console.error("MAVENZA outpaint failed", { status: e?.status, message: e?.message, body: e?.body });
+    if (e?.status === 401 || e?.status === 403) return respond(res, 502, { error: "Hugging Face menolak token/akses. Periksa HF_TOKEN dan apakah Space bersifat privat." });
+    if (e?.status === 404) return respond(res, 502, { error: "Endpoint Space tidak ditemukan. Periksa HF_SPACE_URL dan HF_SPACE_API." });
+    if (e?.status === 429) return respond(res, 429, { error: "Kuota GPU Hugging Face habis. Tunggu atau gunakan akun dengan kuota lebih besar." });
+    return respond(res, 502, { error: "Pemrosesan AI gagal. Lihat log fungsi Vercel untuk detailnya." });
+  } finally { clearTimeout(timer); }
 }

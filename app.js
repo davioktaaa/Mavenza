@@ -186,16 +186,17 @@ async function photoStudio(fs,o){
 }
 
 
-// ===== Util: MIME -> ekstensi (dipakai agar nama file selalu cocok dengan isi blob) =====
+// ===== Util: MIME -> ekstensi (nama file selalu cocok dengan isi blob) =====
 function extFromMime(m){m=String(m||"").toLowerCase();return m==="image/png"?"png":m==="image/webp"?"webp":(m==="image/jpeg"||m==="image/jpg")?"jpg":"png"}
 function blobToBase64(b){return new Promise((ok,no)=>{const r=new FileReader();r.onload=()=>ok(String(r.result).split(",")[1]||"");r.onerror=()=>no(Error("Gagal membaca gambar."));r.readAsDataURL(b)})}
 function base64ToBlob(b64,type){const bin=atob(b64),u=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)u[i]=bin.charCodeAt(i);return new Blob([u],{type:type||"image/png"})}
+function canvasPNG(c,sw,sh){const s=document.createElement("canvas");s.width=sw;s.height=sh;const x=s.getContext("2d");x.imageSmoothingQuality="high";x.drawImage(c,0,0,sw,sh);return new Promise((ok,no)=>s.toBlob(b=>{s.width=s.height=1;b?ok(b):no(Error("Gagal menyiapkan gambar untuk AI."))},"image/png"))}
 
-// ===== Langkah B: kirim kanvas ke endpoint AI (server membaca GEMINI_API_KEY) =====
-async function outpaintViaAI(blob){
+// ===== Kirim imageCanvas + maskCanvas ke backend inpainting (token HF hanya ada di server) =====
+async function outpaintViaAI(imageBlob,maskBlob){
  const ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),58000);
  try{
-  const r=await fetch("/api/outpaint",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({image:await blobToBase64(blob),mimeType:blob.type||"image/jpeg"}),signal:ctl.signal});
+  const r=await fetch("/api/outpaint",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({image:await blobToBase64(imageBlob),mask:await blobToBase64(maskBlob)}),signal:ctl.signal});
   const d=await r.json().catch(()=>({}));
   if(!r.ok||!d.image)throw Error(d.error||("Layanan AI gagal (HTTP "+r.status+")."));
   return base64ToBlob(d.image,d.mimeType);
@@ -203,120 +204,55 @@ async function outpaintViaAI(blob){
  finally{clearTimeout(timer)}
 }
 
-// Isi sisi kiri/kanan dengan pantulan lokal (dipakai sebagai cadangan jika AI gagal / tidak selaras).
-function reflectSides(x,im,W,left,right){
- const sw=im.width,tile=(xp,flip)=>{x.save();if(flip){x.translate(xp+sw,0);x.scale(-1,1);x.drawImage(im,0,0)}else x.drawImage(im,xp,0);x.restore()};
- x.imageSmoothingEnabled=false;
- for(let xp=left-sw,f=true;xp+sw>0;xp-=sw,f=!f)tile(xp,f);
- for(let xp=right,f=true;xp<W;xp+=sw,f=!f)tile(xp,f);
-}
-
-// Selisih rata-rata RGB antara strip tepi foto asli dan strip AI di posisi yang sama.
-// Nilai besar = AI menggeser/mengubah skala isi, sehingga sambungan akan terlihat.
-function seamDiff(aiCanvas,im,left,strip){
- const H=im.height,s=Math.max(2,Math.min(strip,Math.floor(im.width/4))),t=document.createElement("canvas");t.width=s*2;t.height=H;
- const tx=t.getContext("2d",{willReadFrequently:true});let total=0,n=0;
- for(const [sx,ax] of [[0,left],[im.width-s,left+im.width-s]]){
-  tx.clearRect(0,0,t.width,t.height);tx.drawImage(im,sx,0,s,H,0,0,s,H);tx.drawImage(aiCanvas,ax,0,s,H,s,0,s,H);
-  const a=tx.getImageData(0,0,s,H).data,b=tx.getImageData(s,0,s,H).data;
-  for(let i=0;i<a.length;i+=16){total+=Math.abs(a[i]-b[i])+Math.abs(a[i+1]-b[i+1])+Math.abs(a[i+2]-b[i+2]);n+=3}
- }
- t.width=t.height=1;return n?total/n:0;
-}
-
-// ===== Langkah C: layering final. Piksel foto asli digambar ulang di atas hasil AI.
-// Hanya F piksel di tepi kiri/kanan foto yang di-feather; seluruh bagian dalam = 100% piksel asli. =====
-function compositeOriginalOverAI(x,im,left,feather){
- const sw=im.width,sh=im.height,F=Math.max(1,Math.min(feather,Math.floor(sw/4)));
- const layer=document.createElement("canvas");layer.width=sw;layer.height=sh;
- const lx=layer.getContext("2d");lx.imageSmoothingEnabled=false;lx.drawImage(im,0,0);
- lx.globalCompositeOperation="destination-in";
- const g=lx.createLinearGradient(0,0,sw,0);
- g.addColorStop(0,"rgba(0,0,0,0)");g.addColorStop(F/sw,"rgba(0,0,0,1)");g.addColorStop(1-F/sw,"rgba(0,0,0,1)");g.addColorStop(1,"rgba(0,0,0,0)");
- lx.fillStyle=g;lx.fillRect(0,0,sw,sh);
- x.save();x.imageSmoothingEnabled=false;x.globalCompositeOperation="source-over";x.globalAlpha=1;x.drawImage(layer,left,0);x.restore();
- layer.width=layer.height=1;
-}
-
-// Alur penuh AI Outpainting. Mengembalikan {blob,note}.
-async function aiOutpaintOne(im,o){
- const sourceW=im.width,sourceH=im.height,H=sourceH,W=Math.ceil(H*16/9),left=Math.floor((W-sourceW)/2),right=left+sourceW;
- if(W*H>40000000||W>16000)throw Error("Resolusi foto terlalu besar untuk diproses dengan aman di browser. Coba salinan beresolusi lebih kecil.");
- // Langkah A: kanvas 16:9, foto asli utuh di tengah (tanpa crop/resize/filter), sisi diberi penanda magenta.
- const c=document.createElement("canvas");c.width=W;c.height=H;const x=c.getContext("2d",{alpha:false});
- if(!x)throw Error("Browser tidak menyediakan Canvas 2D.");
- x.fillStyle="#ff00ff";x.fillRect(0,0,W,H);x.imageSmoothingEnabled=false;x.drawImage(im,left,0,sourceW,sourceH);
- let fallback="";
- try{
-  // Versi kecil untuk dikirim (batas body Vercel 4.5 MB); hasil final tetap memakai piksel asli.
-  const sc=Math.min(1,1280/W),sw=Math.max(16,Math.round(W*sc)),sh=Math.max(9,Math.round(H*sc)),s=document.createElement("canvas");s.width=sw;s.height=sh;
-  const sx=s.getContext("2d");sx.imageSmoothingQuality="high";sx.drawImage(c,0,0,sw,sh);
-  const sent=await new Promise((ok,no)=>s.toBlob(b=>b?ok(b):no(Error("Gagal menyiapkan kanvas untuk AI.")),"image/jpeg",.9));s.width=s.height=1;
-  const aiBlob=await outpaintViaAI(sent),ai=await bmp(aiBlob);
-  x.imageSmoothingEnabled=true;x.imageSmoothingQuality="high";x.drawImage(ai,0,0,W,H);ai.close?.();
-  const diff=seamDiff(c,im,left,24);
-  if(diff>45){console.warn("[MAVENZA] Hasil AI tidak selaras dengan foto asli (selisih tepi "+diff.toFixed(1)+"). Memakai Smart Extend lokal.");throw Error("Hasil AI tidak selaras dengan foto asli")}
- }catch(e){
-  console.error("[MAVENZA] AI Outpaint gagal, memakai Smart Extend lokal:",e);
-  fallback=" · AI tidak dipakai ("+(e&&e.message||"gagal")+"), sisi diisi Smart Extend lokal";
-  x.fillStyle="#000";x.fillRect(0,0,W,H);reflectSides(x,im,W,left,right);
- }
- // Langkah C: gambar ulang foto asli di tengah dengan feather tipis (8–16 px) hanya di sambungan.
- const feather=Math.max(8,Math.min(16,Math.round(sourceW*.012)));
- compositeOriginalOverAI(x,im,left,feather);
- const blob=await new Promise((ok,no)=>c.toBlob(b=>b?ok(b):no(Error("Gagal membuat PNG. Coba kurangi resolusi foto.")),"image/png"));
- c.width=c.height=1;
- return{blob,note:(fallback?"Smart Extend lokal":"AI Outpaint")+` · ${W}×${H}px · foto asli ${sourceW}×${sourceH}px dikomposit ulang di tengah (feather ${feather}px hanya di sambungan)`+fallback};
-}
-
-// ===== Smart Extend lokal: perluas sisi, foto sumber tetap utuh =====
+// ===== Portrait ke Landscape: AI Outpainting + kompositing foto asli =====
 async function portraitToLandscape(fs,o){
- const z=new JSZip(),mode=o.sv||"smart";let last;
+ const z=new JSZip(),mode=o.sv||"ai";let last;
  for(let i=0;i<fs.length;i++){
-  chk();const file=fs[i],im=await bmp(file);
-  const sourceW=im.width,sourceH=im.height,targetRatio=16/9;
-  if(sourceW/sourceH>=targetRatio){
-   // Jangan crop foto yang sudah landscape. Simpan apa adanya.
-   const c=document.createElement("canvas");c.width=sourceW;c.height=sourceH;
-   const x=c.getContext("2d");x.drawImage(im,0,0);
+  chk();const file=fs[i],im=await bmp(file),sourceW=im.width,sourceH=im.height;
+  if(sourceW/sourceH>=16/9){
+   // Foto sudah landscape: simpan apa adanya, tanpa crop/ubah.
+   const c=document.createElement("canvas");c.width=sourceW;c.height=sourceH;c.getContext("2d").drawImage(im,0,0);
    last=await new Promise((ok,no)=>c.toBlob(b=>b?ok(b):no(Error("Gagal mengekspor foto.")),"image/png"));
-   c.width=c.height=1;im.close?.();o.note=`Foto sudah landscape (${sourceW}×${sourceH}px). Tidak ada bagian yang dipotong atau diubah.`;
+   c.width=c.height=1;o.note=`Foto sudah landscape (${sourceW}×${sourceH}px). Tidak ada bagian yang dipotong atau diubah.`;
   }else if(mode==="ai"){
-   const r=await aiOutpaintOne(im,o);last=r.blob;im.close?.();o.note=r.note;
-  }else if(mode==="smart"){
-   // Kanvas mempertahankan tinggi dan seluruh ukuran sumber; hanya menambah ruang kiri/kanan.
-   const H=sourceH,W=Math.ceil(H*targetRatio),left=Math.floor((W-sourceW)/2),right=left+sourceW;
+   const H=sourceH,W=Math.ceil(H*16/9),left=Math.floor((W-sourceW)/2),right=left+sourceW;
    if(W*H>40000000||W>16000)throw Error("Resolusi foto terlalu besar untuk diproses dengan aman di browser. Coba salinan beresolusi lebih kecil.");
-   const c=document.createElement("canvas");c.width=W;c.height=H;const x=c.getContext("2d",{alpha:false});
-   if(!x)throw Error("Browser tidak menyediakan Canvas 2D.");
-   x.imageSmoothingEnabled=false;
-   // Perluas sisi menggunakan refleksi lokal tanpa blur atau filter.
-   // Ini bukan generative AI; hasilnya gratis, offline, dan tidak mengirim foto.
-   const tile=(xp,flip)=>{
-    x.save();
-    if(flip){x.translate(xp+sourceW,0);x.scale(-1,1);x.drawImage(im,0,0)}
-    else x.drawImage(im,xp,0);
-    x.restore();
-   };
-   for(let xp=left-sourceW,flip=true;xp+sourceW>0;xp-=sourceW,flip=!flip)tile(xp,flip);
-   for(let xp=right,flip=true;xp<W;xp+=sourceW,flip=!flip)tile(xp,flip);
-   // Foto asli ditaruh paling akhir, tanpa filter, crop, scale, atau transparansi.
-   // Area sumber dipertahankan utuh di tengah; hanya area tambahan yang direfleksikan.
-   x.drawImage(im,left,0,sourceW,sourceH);
-   last=await new Promise((ok,no)=>c.toBlob(b=>b?ok(b):no(Error("Gagal membuat PNG. Coba kurangi resolusi foto.")),"image/png"));
-   c.width=c.height=1;
-   im.close?.();o.note=`Smart Extend lokal · ${W}×${H}px · foto asli ${sourceW}×${sourceH}px dipertahankan utuh di tengah · hanya sisi kiri/kanan yang dibuat.`;
+   // 1a. imageCanvas 16:9: latar hitam, foto asli di tengah (tanpa crop, tanpa resize).
+   const imageCanvas=document.createElement("canvas");imageCanvas.width=W;imageCanvas.height=H;
+   const ix=imageCanvas.getContext("2d",{alpha:false});if(!ix)throw Error("Browser tidak menyediakan Canvas 2D.");
+   ix.fillStyle="#000";ix.fillRect(0,0,W,H);ix.imageSmoothingEnabled=false;ix.drawImage(im,left,0,sourceW,sourceH);
+   // 1b. maskCanvas: tengah HITAM (dikunci), sisi PUTIH (diisi AI); transisi lembut 4–8px di luar tepi foto.
+   const maskCanvas=document.createElement("canvas");maskCanvas.width=W;maskCanvas.height=H;
+   const mx=maskCanvas.getContext("2d",{alpha:false});
+   mx.fillStyle="#fff";mx.fillRect(0,0,W,H);mx.fillStyle="#000";mx.fillRect(left,0,sourceW,H);
+   const F=Math.max(4,Math.min(8,Math.round(sourceW*.01)));
+   let g=mx.createLinearGradient(left-F,0,left,0);g.addColorStop(0,"#fff");g.addColorStop(1,"#000");mx.fillStyle=g;mx.fillRect(left-F,0,F,H);
+   g=mx.createLinearGradient(right,0,right+F,0);g.addColorStop(0,"#000");g.addColorStop(1,"#fff");mx.fillStyle=g;mx.fillRect(right,0,F,H);
+   // Kirim versi ≤1024px lebar (kelipatan 8, sesuai SDXL); hasil final tetap memakai piksel asli.
+   const sc=Math.min(1,1024/W),sw=Math.max(8,Math.round(W*sc/8)*8),sh=Math.max(8,Math.round(H*sc/8)*8);
+   prog((i+.2)/fs.length*95,"Menyiapkan kanvas dan mask "+(i+1)+" dari "+fs.length);
+   const [imgPng,maskPng]=await Promise.all([canvasPNG(imageCanvas,sw,sh),canvasPNG(maskCanvas,sw,sh)]);
+   maskCanvas.width=maskCanvas.height=1;
+   prog((i+.4)/fs.length*95,"AI mengisi sisi kiri & kanan (bisa 10–60 detik)…");
+   const aiBlob=await outpaintViaAI(imgPng,maskPng),ai=await bmp(aiBlob);
+   // 3. Kanvas final: hasil AI dulu, lalu foto asli digambar ulang di tengah => piksel subjek 100% asli.
+   const x=imageCanvas.getContext("2d");x.imageSmoothingEnabled=true;x.imageSmoothingQuality="high";
+   x.drawImage(ai,0,0,W,H);ai.close?.();
+   x.imageSmoothingEnabled=false;x.drawImage(im,left,0,sourceW,sourceH);
+   last=await new Promise((ok,no)=>imageCanvas.toBlob(b=>b?ok(b):no(Error("Gagal membuat PNG. Coba kurangi resolusi foto.")),"image/png"));
+   imageCanvas.width=imageCanvas.height=1;
+   o.note=`AI Outpaint · ${W}×${H}px · foto asli ${sourceW}×${sourceH}px ditempel ulang utuh di tengah · hanya sisi kiri/kanan dibuat AI.`;
   }else{
    const W=1600,H=900,c=document.createElement("canvas");c.width=W;c.height=H;const x=c.getContext("2d");
-   if(mode==="blur"){
-    const sc=Math.max(W/sourceW,H/sourceH);x.save();x.filter="blur(30px) brightness(.72)";x.drawImage(im,(W-sourceW*sc)/2,(H-sourceH*sc)/2,sourceW*sc,sourceH*sc);x.restore();
-   }else{x.fillStyle=mode==="black"?"#111":"#fff";x.fillRect(0,0,W,H)}
+   x.fillStyle=mode==="black"?"#111":"#fff";x.fillRect(0,0,W,H);
    const scale=Math.min((W-48)/sourceW,(H-48)/sourceH),w=sourceW*scale,h=sourceH*scale;
    x.imageSmoothingEnabled=true;x.imageSmoothingQuality="high";x.drawImage(im,(W-w)/2,(H-h)/2,w,h);
-   last=await new Promise((ok,no)=>c.toBlob(b=>b?ok(b):no(Error("Gagal membuat gambar.")),"image/png"));c.width=c.height=1;im.close?.();
-   o.note="Mode latar: foto diperkecil agar muat di kanvas 16:9. Gunakan Smart Extend untuk mempertahankan ukuran sumber dan menambah sisi.";
+   last=await new Promise((ok,no)=>c.toBlob(b=>b?ok(b):no(Error("Gagal membuat gambar.")),"image/png"));c.width=c.height=1;
+   o.note="Latar polos tanpa AI: foto diperkecil agar muat di kanvas 16:9. Pilih AI Outpaint untuk memperluas sisi.";
   }
-  const ext=extFromMime(last.type);if(fs.length>1)z.file(String(i+1).padStart(2,"0")+"_landscape_"+base(file.name)+"."+ext,last);
+  im.close?.();
+  const ext=extFromMime(last.type);
+  if(fs.length>1)z.file(String(i+1).padStart(2,"0")+"_landscape_"+base(file.name)+"."+ext,last);
   prog((i+1)/fs.length*95,"Memperluas foto "+(i+1)+" dari "+fs.length);await tick();
  }
  if(fs.length===1){o.ext=extFromMime(last.type);return last}o.ext="zip";return z.generateAsync({type:"blob"});
@@ -388,7 +324,7 @@ const OPS=[
 {id:"p2j",s:"Halaman jadi gambar.",i:"🖼️",t:"PDF ke JPG",a:".pdf",x:"jpg",fn:p2j,sel:[["std","Kualitas standar"],["hi","Kualitas tinggi"]]},
 {id:"png2jpg",s:"Format lebih ringan.",i:"🔀",t:"PNG ke JPG",a:"image/*",m:1,min:1,x:"jpg",fn:png2jpg,h:"Latar transparan menjadi putih."},
 {id:"jpg2png",s:"Format tanpa kompresi lossy.",i:"🔀",t:"JPG ke PNG",a:"image/*",m:1,min:1,x:"png",fn:jpg2png},
-{id:"portrait_land",s:"Perluas foto portrait ke landscape 16:9 tanpa crop. Foto sumber tetap utuh di tengah.",i:"🖼️",t:"Portrait ke Landscape",a:"image/*",m:1,min:1,x:"png",fn:portraitToLandscape,sel:[["ai","AI Outpaint (kiri/kanan diisi Gemini, foto asli dikomposit ulang) — mengirim foto ke server"],["smart","Smart Extend lokal · gratis tanpa batas"],["blur","Latar blur (foto diperkecil)"],["white","Latar putih (foto diperkecil)"],["black","Latar hitam (foto diperkecil)"]],h:`<b>Smart Extend lokal:</b> gratis tanpa batas, tanpa API key, dan foto tidak diunggah. Area tengah ditaruh kembali dari file sumber tanpa crop, filter, resize, atau transparansi; hanya sisi kiri dan kanan yang dibuat dari pola tepi foto. <b>Catatan jujur:</b> ini bukan AI generatif dan tidak dapat menciptakan objek/detail baru yang benar-benar memahami adegan. Hasil sisi dapat memiliki pola pantulan pada latar yang rumit. Ekspor PNG.`},
+{id:"portrait_land",s:"Perluas foto portrait ke landscape 16:9 dengan AI Outpaint. Foto asli tetap utuh di tengah.",i:"🖼️",t:"Portrait ke Landscape",a:"image/*",m:1,min:1,x:"png",fn:portraitToLandscape,sel:[["ai","AI Outpaint (sisi kiri/kanan digambar AI, foto asli dikunci) — foto dikirim ke server"],["white","Latar putih (tanpa AI)"],["black","Latar hitam (tanpa AI)"]],h:`<b>AI Outpaint (inpainting + mask):</b> foto asli ditaruh di tengah kanvas 16:9 tanpa crop, lalu AI hanya mengisi sisi kiri dan kanan (area putih pada mask). Setelah hasil AI diterima, foto asli digambar ulang di tengah sehingga wajah dan subjek tetap 100% piksel asli. Foto dikirim ke server MAVENZA dan layanan Hugging Face; butuh HF_TOKEN dan HF_SPACE_URL di Vercel. Ekspor PNG.`},
 {id:"img_rs",s:"Ubah dimensi, rasio terjaga.",i:"📐",t:"Ubah Ukuran Gambar",a:"image/*",x:"jpg",fn:img_rs,tp:"Lebar (px), mis. 1200",sel:[[".9","Kualitas tinggi"],[".75","Seimbang"],[".55","Hemat"]]},
 {id:"photo_studio",s:"Edit foto langsung di browser. File asli tidak ditimpa.",i:"🎨",t:"Studio Foto",a:"image/*",m:0,x:"jpg",fn:photoStudio,studio:1,h:"Atur crop dalam persen, rotasi, pencerminan, cahaya, kontras, dan format ekspor. Pemrosesan lokal; tidak mengunggah foto."},
 {id:"c_pdf",s:"Persempit berkas, tanpa saksi.",i:"📕",t:"Kompres PDF",a:".pdf",c:1,x:"pdf",fn:c_pdf,h:"Ringan: rapikan struktur. Sedang/Kuat atau target: halaman jadi gambar (teks tidak bisa diseleksi)."},

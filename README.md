@@ -22,12 +22,13 @@ Aplikasi menggunakan fungsi serverless Vercel pada folder `api/`. Untuk menguji 
 
 API key hanya dibaca oleh fungsi server. Jangan menaruh key di `index.html`, file konfigurasi publik, atau commit Git. Fitur non-AI tetap dapat digunakan tanpa kedua key tersebut. Gemini memakai model `gemini-3.5-flash-lite` untuk tes koneksi. Tes koneksi mencoba ulang gangguan sementara; kesalahan key, kuota, atau akses model tetap perlu diperbaiki di akun penyedia.
 
-## Portrait ke Landscape (Smart Extend lokal)
+## Portrait ke Landscape (AI Outpaint)
 
-- **Smart Extend lokal:** gratis tanpa batas, API key, atau unggah server. Foto sumber ditempatkan kembali di tengah pada ukuran piksel aslinya, tanpa crop, filter, resize, atau transparansi. Hanya ruang kiri dan kanan yang dibuat dari pantulan pola tepi foto; hasil diekspor sebagai PNG.
-- **Batasan penting:** fitur ini adalah pemrosesan gambar lokal, bukan AI generatif. Ia tidak memahami adegan atau menciptakan objek/detail baru secara semantik. Pantulan dapat terlihat sebagai pengulangan/terbalik pada latar kompleks, rambut, teks, atau objek yang menyentuh tepi foto. Fitur ini tidak dapat menciptakan detail baru atau menjamin sambungan semantik sempurna. Tidak ada layanan AI generatif yang dapat dijanjikan gratis tanpa batas.
-- Jika foto sumber sudah memiliki rasio landscape 16:9 atau lebih lebar, MAVENZA menyimpannya apa adanya agar tidak memotong atau mengubah foto.
-- Mode latar blur/putih/hitam tersedia sebagai alternatif, tetapi foto akan diperkecil agar muat pada kanvas 16:9. Gunakan Smart Extend bila prioritasnya mempertahankan sumber utuh.
+Alur: (1) browser membuat `imageCanvas` 16:9 (foto asli di tengah, latar hitam) dan `maskCanvas` (tengah hitam = dikunci, sisi putih = diisi AI, transisi 4–8 px); (2) keduanya dikirim sebagai PNG base64 ke `api/outpaint.js`, yang memanggil Gradio Space inpainting di Hugging Face; (3) hasil AI digambar ke kanvas final, lalu foto asli digambar ulang di tengah dengan `drawImage()` sehingga piksel subjek 100% asli.
+
+Foto dikirim ke server dan layanan Hugging Face. Tidak ada mode mirror/blur; tersedia juga latar putih/hitam tanpa AI.
+
+Environment Variables Vercel: `HF_TOKEN`, `HF_SPACE_URL`, opsional `HF_SPACE_API` (default `predict`) dan `HF_SPACE_SECRET`. Model `diffusers/stable-diffusion-xl-1.0-inpainting-0.1` tidak tersedia di HF Inference API, sehingga dipanggil lewat Space.
 
 ## Mengatur tampilan
 
