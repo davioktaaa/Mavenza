@@ -12,7 +12,7 @@ for (const file of ['package.json', 'vercel.json', 'manifest.webmanifest']) {
   catch (e) { fail(`${file} valid JSON`, e.message); }
 }
 
-for (const file of ['api/outpaint.js', 'api/gemini-test.js']) {
+for (const file of ['api/gemini-test.js']) {
   const result = spawnSync(process.execPath, ['--check', resolve(root, file)], { encoding: 'utf8' });
   if (result.status === 0) pass(`${file} syntax`); else fail(`${file} syntax`, result.stderr || result.stdout);
 }
@@ -42,10 +42,7 @@ const checks = [
   ['Vault opens saved files for editing', html.includes('R={name:r.name,blob:r.blob')],
   ['no client-side Gemini key input or storage', !html.includes('id="aiKey"') && !html.includes('sessionStorage.setItem(AI_KEY_STORE') && !/AIza[0-9A-Za-z_-]{20,}/.test(html)],
   ['privacy notice distinguishes local and AI processing', html.includes('mengirim berkas yang dipilih ke penyedia terkait')],
-  ['environment example contains blank keys only', (await readFile(resolve(root, '.env.example'), 'utf8')).includes('FAL_KEY=\nGEMINI_API_KEY=\n')],
-  ['FAL credentials are read server-side only', (await readFile(resolve(root, 'api/outpaint.js'), 'utf8')).includes('process.env.FAL_KEY') && !html.includes('FAL_KEY=')],
-  ['outpaint uses official fal queue client', (await readFile(resolve(root, 'api/outpaint.js'), 'utf8')).includes('fal.subscribe(\"fal-ai/image-apps-v2/outpaint\"')],
-  ['outpaint has bounded upload and retry guidance', (await readFile(resolve(root, 'api/outpaint.js'), 'utf8')).includes('content-length') && (await readFile(resolve(root, 'api/outpaint.js'), 'utf8')).includes('Retry-After')],
+  ['no paid fal.ai dependency', !html.includes('fal.ai') && !html.includes('/api/outpaint')],
   ['Gemini transient failures are retried', (await readFile(resolve(root, 'api/gemini-test.js'), 'utf8')).includes('attempt < 3')]
 ];
 for (const [label, ok] of checks) ok ? pass(label) : fail(label);
@@ -109,12 +106,9 @@ const layoutChecks = [
 ];
 for (const [name, ok] of layoutChecks) ok ? pass(name) : fail(name);
 
-const outpaintSourceV6 = await readFile(resolve(root, 'api/outpaint.js'), 'utf8');
 const v6Checks = [
   ['floating mascot UI and controls are removed', !/id="mv"|id="mt"|id="mi"|id="bb"/.test(html)],
   ['clean responsive workspace styling is present', html.includes('max-width:1160px') && html.includes('grid-template-columns:repeat(4,minmax(0,1fr))')],
-  ['outpaint sends validated data URI directly to fal', outpaintSourceV6.includes('image_url: body.image') && !outpaintSourceV6.includes('fal.storage.upload')],
-  ['outpaint maps provider auth, billing, validation and busy errors', ['FAL_KEY ditolak','Saldo atau kredit','menolak foto atau parameter','membatasi permintaan'].every(x => outpaintSourceV6.includes(x))],
   ['legacy mascot runtime is removed', !/MAVRÉX|Maskot|id="mv"|id="mt"/.test(html)],
 ];
 for (const [name, ok] of v6Checks) ok ? pass(name) : fail(name);
@@ -128,8 +122,6 @@ const filePanelChecks = [
 for (const [name, ok] of filePanelChecks) ok ? pass(name) : fail(name);
 
 const v7Checks = [
-  ['outpaint client rescales photo and respects EXIF orientation', html.includes('sx.drawImage(im,0,0,pw,ph)') && html.includes('Math.min(1,1380/need')],
-  ['outpaint client explains result download failures', html.includes('gagal diunduh ke browser')],
   ['Gemini client waits long enough for server retries', html.includes('abort(),55000)')],
   ['Gemini route falls back when thinking config is rejected', (await readFile(resolve(root, 'api/gemini-test.js'), 'utf8')).includes('useThinking = false')],
   ['service worker never returns an empty response and skips /api', (await readFile(resolve(root, 'sw.js'), 'utf8')).includes('Response.error()') && (await readFile(resolve(root, 'sw.js'), 'utf8')).includes('/api/')],

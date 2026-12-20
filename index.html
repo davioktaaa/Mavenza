@@ -237,7 +237,7 @@ footer{color:#8795a8;letter-spacing:.2px}footer b{font:800 12px Inter,system-ui,
 <label class="ai-label" for="aiModel">Model untuk pemeriksaan</label>
 <select id="aiModel"><option value="gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite</option></select>
 <div class="ai-actions"><button class="btn pk" id="aiRetest" type="button">Tes koneksi</button></div>
-<p class="ai-foot">Tambahkan <code>GEMINI_API_KEY</code> pada Vercel → Settings → Environment Variables, lalu redeploy. Jangan tempel API key di halaman web atau menyimpannya di browser. Outpainting menggunakan <code>FAL_KEY</code> yang terpisah.</p>
+<p class="ai-foot">Tambahkan <code>GEMINI_API_KEY</code> pada Vercel → Settings → Environment Variables, lalu redeploy. Jangan tempel API key di halaman web atau menyimpannya di browser.</p>
 </div>
 <p class="mut">Privasi: alat standar memproses berkas di browser. Fitur AI mengirim berkas yang dipilih ke penyedia terkait setelah persetujuan. Vault dan riwayat tersimpan lokal di browser ini, tanpa sinkronisasi otomatis.</p></div></section>
 <footer><b>MAVENZA</b><br>Pemrosesan lokal untuk alat standar. Fitur AI memakai layanan pihak ketiga setelah persetujuan.</footer>
@@ -441,29 +441,32 @@ async function portraitToLandscape(fs,o){
  const z=new JSZip(),W=1600,H=900,mode=o.sv||"blur";let last;
  for(let i=0;i<fs.length;i++){
   chk();const file=fs[i],im=await bmp(file),c=document.createElement("canvas");c.width=W;c.height=H;let x=c.getContext("2d",{alpha:false});
-  if(mode==="ai"){
-   if(!/^image\/(png|jpeg|webp)$/.test(file.type))throw Error("AI Outpainting mendukung JPG, PNG, dan WebP. Konversikan HEIC/GIF terlebih dahulu.");
-   if(im.width*9>=im.height*16)throw Error("Foto ini sudah selebar landscape 16:9. Gunakan foto portrait atau pilih mode blur.");
-   let okAI=false;try{okAI=sessionStorage.getItem("mv_ai_ok")==="1"}catch(e){}
-   if(!okAI){if(!confirm("Foto akan dikirim ke layanan pihak ketiga (fal.ai) untuk diproses. Lanjutkan?"))throw Error("Dibatalkan");try{sessionStorage.setItem("mv_ai_ok","1")}catch(e){}}
-   // Skala otomatis: tiap sisi perluasan maksimal 700 px dan berkas kiriman maksimal ±2,8 MB. Orientasi EXIF sudah diterapkan oleh bmp().
-   const need=im.height*16/9-im.width,ms=Math.min(1,1380/need,2048/Math.max(im.width,im.height)),pw=Math.max(1,Math.round(im.width*ms)),ph=Math.max(2,Math.round(im.height*ms));
-   const targetW=Math.ceil(ph*16/9),extra=targetW-pw,left=Math.floor(extra/2),right=extra-left;
-   if(extra<2||left>700||right>700)throw Error("Foto tidak dapat diperluas dengan aman oleh AI. Gunakan mode blur atau foto dengan rasio portrait normal.");
+  if(mode==="smart"){
+   const ph=Math.min(im.height,2160),ps=ph/im.height,pw=Math.max(1,Math.round(im.width*ps)),targetW=Math.round(ph*16/9);
+   if(pw>=targetW)throw Error("Foto ini sudah selebar landscape 16:9. Gunakan foto portrait atau pilih mode blur.");
    c.width=targetW;c.height=ph;x=c.getContext("2d",{alpha:false});
-   const sc=document.createElement("canvas");sc.width=pw;sc.height=ph;const sx=sc.getContext("2d",{alpha:false});sx.fillStyle="#fff";sx.fillRect(0,0,pw,ph);sx.imageSmoothingEnabled=true;sx.imageSmoothingQuality="high";sx.drawImage(im,0,0,pw,ph);
-   let q=.92,up=null;while(q>=.4){up=await new Promise(ok=>sc.toBlob(ok,"image/jpeg",q));if(!up||up.size<=2.8*1024*1024)break;q-=.12}
-   sc.width=sc.height=1;if(!up||up.size>2.8*1024*1024)throw Error("Foto terlalu besar untuk dikirim ke AI. Kecilkan dimensinya atau gunakan mode blur.");
-   const data=await new Promise((ok,no)=>{const r=new FileReader();r.onload=()=>ok(r.result);r.onerror=()=>no(Error("Gagal membaca foto"));r.readAsDataURL(up)});
-   prog(i/fs.length*90+3,"AI sedang memperluas sisi foto "+(i+1)+"...");
-   const callAI=async()=>{const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),110000);try{return await fetch("/api/outpaint",{method:"POST",headers:{"Content-Type":"application/json"},signal:controller.signal,body:JSON.stringify({image:data,expand_left:left,expand_right:right})})}catch(err){if(err.name==="AbortError")throw Error("AI terlalu lama merespons. Coba lagi nanti atau gunakan mode blur gratis.");throw Error("Koneksi AI terputus. Periksa internet lalu coba lagi.")}finally{clearTimeout(timeout)}};
-   let resp=await callAI();if(resp.status===503){await new Promise(r=>setTimeout(r,2500));chk();resp=await callAI()}
-   const payload=await resp.json().catch(()=>({}));if(!resp.ok)throw Error(payload.error||"Layanan AI gagal. Periksa FAL_KEY pada Vercel.");
-   if(typeof payload.image!=="string")throw Error("Layanan AI tidak mengembalikan gambar. Coba lagi.");
-   let aiBlob;try{const ir=await fetch(payload.image,{cache:"no-store"});if(!ir.ok)throw Error("x");aiBlob=await ir.blob()}catch(err){throw Error("Hasil AI sudah dibuat tetapi gagal diunduh ke browser. Coba lagi atau gunakan mode blur.")}
-   let aiImg;try{aiImg=await bmp(aiBlob)}catch(err){throw Error("Hasil AI tidak dapat dibaca sebagai gambar. Coba lagi.")}
-   // Bagian tengah ditempel ulang dari foto asli (sudah diskalakan) agar subjek tidak berubah.
-   x.fillStyle="#fff";x.fillRect(0,0,c.width,c.height);x.imageSmoothingEnabled=true;x.imageSmoothingQuality="high";x.drawImage(aiImg,0,0,c.width,c.height);x.drawImage(im,left,0,pw,ph);aiImg.close?.();o.ext="png";
+   const left=Math.floor((targetW-pw)/2),right=left+pw;
+   // Lapisan cermin: foto dipantulkan bergantian ke kiri dan kanan sampai memenuhi 16:9.
+   const ext=document.createElement("canvas");ext.width=targetW;ext.height=ph;const ex=ext.getContext("2d",{alpha:false});
+   const tile=(xp,flip)=>{ex.save();ex.translate(xp+(flip?pw:0),0);ex.scale(flip?-1:1,1);ex.drawImage(im,0,0,pw,ph);ex.restore()};
+   for(let k=0,xp=left-pw;xp+pw>0;k++,xp-=pw)tile(xp,k%2===0);
+   for(let k=0,xp=right;xp<targetW;k++,xp+=pw)tile(xp,k%2===0);
+   x.imageSmoothingEnabled=true;x.imageSmoothingQuality="high";
+   // 1) dasar: cermin sangat blur agar warna dan cahaya menyatu
+   x.filter="blur("+Math.round(ph/40)+"px)";x.drawImage(ext,-40,-40,targetW+80,ph+80);x.filter="none";
+   // 2) dekat tepi foto: cermin lebih tajam, memudar ke arah luar
+   const near=document.createElement("canvas");near.width=targetW;near.height=ph;const nx=near.getContext("2d");
+   nx.filter="blur("+Math.max(2,Math.round(ph/200))+"px)";nx.drawImage(ext,-8,-8,targetW+16,ph+16);nx.filter="none";
+   const fade=Math.min(left,Math.round(ph*.22));nx.globalCompositeOperation="destination-in";
+   const g=nx.createLinearGradient(0,0,targetW,0),a=Math.max(0,(left-fade)/targetW),b=left/targetW,c2=right/targetW,d=Math.min(1,(right+fade)/targetW);
+   g.addColorStop(0,"rgba(0,0,0,0)");g.addColorStop(a,"rgba(0,0,0,0)");g.addColorStop(b,"#000");g.addColorStop(c2,"#000");g.addColorStop(d,"rgba(0,0,0,0)");g.addColorStop(1,"rgba(0,0,0,0)");
+   nx.fillStyle=g;nx.fillRect(0,0,targetW,ph);x.drawImage(near,0,0);
+   // 3) foto asli di tengah dengan tepi dilembutkan agar tidak ada garis sambungan
+   const mid=document.createElement("canvas");mid.width=pw;mid.height=ph;const mx=mid.getContext("2d");mx.drawImage(im,0,0,pw,ph);
+   const f=Math.min(40,pw/6),mg=mx.createLinearGradient(0,0,pw,0);mx.globalCompositeOperation="destination-in";
+   mg.addColorStop(0,"rgba(0,0,0,0)");mg.addColorStop(f/pw,"#000");mg.addColorStop(1-f/pw,"#000");mg.addColorStop(1,"rgba(0,0,0,0)");mx.fillStyle=mg;mx.fillRect(0,0,pw,ph);
+   x.drawImage(mid,left,0);
+   ext.width=ext.height=near.width=near.height=mid.width=mid.height=1;
   }else{
    if(mode==="blur"){
     const bg=document.createElement("canvas");bg.width=W;bg.height=H;const bx=bg.getContext("2d"),sc=Math.max(W/im.width,H/im.height);bx.drawImage(im,(W-im.width*sc)/2,(H-im.height*sc)/2,im.width*sc,im.height*sc);
@@ -472,11 +475,11 @@ async function portraitToLandscape(fs,o){
    }else{x.fillStyle=mode==="black"?"#111":"#fff";x.fillRect(0,0,W,H)}
    const pad=52,scale=Math.min((W-pad*2)/im.width,(H-pad*2)/im.height),w=im.width*scale,h=im.height*scale;x.imageSmoothingEnabled=true;x.imageSmoothingQuality="high";x.drawImage(im,(W-w)/2,(H-h)/2,w,h);
   }
-  last=await new Promise((ok,no)=>c.toBlob(b=>b?ok(b):no(Error("Gagal membuat gambar")),mode==="ai"?"image/png":"image/jpeg",.94));
-  if(fs.length>1)z.file(String(i+1).padStart(2,"0")+"_landscape_"+base(file.name)+(mode==="ai"?".png":".jpg"),last);
+  last=await new Promise((ok,no)=>c.toBlob(b=>b?ok(b):no(Error("Gagal membuat gambar")),"image/jpeg",.94));
+  if(fs.length>1)z.file(String(i+1).padStart(2,"0")+"_landscape_"+base(file.name)+".jpg",last);
   prog((i+1)/fs.length*95,"Menyelesaikan foto "+(i+1)+" dari "+fs.length);im.close?.();c.width=c.height=1;await tick();
  }
- if(fs.length===1){if(mode!=="ai")o.ext="jpg";return last}o.ext="zip";return z.generateAsync({type:"blob"});
+ if(fs.length===1){o.ext="jpg";return last}o.ext="zip";return z.generateAsync({type:"blob"});
 }
 
 // ===== PowerPoint tools =====
@@ -545,7 +548,7 @@ const OPS=[
 {id:"p2j",s:"Halaman jadi gambar.",i:"🖼️",t:"PDF ke JPG",a:".pdf",x:"jpg",fn:p2j,sel:[["std","Kualitas standar"],["hi","Kualitas tinggi"]]},
 {id:"png2jpg",s:"Format lebih ringan.",i:"🔀",t:"PNG ke JPG",a:"image/*",m:1,min:1,x:"jpg",fn:png2jpg,h:"Latar transparan menjadi putih."},
 {id:"jpg2png",s:"Format tanpa kompresi lossy.",i:"🔀",t:"JPG ke PNG",a:"image/*",m:1,min:1,x:"png",fn:jpg2png},
-{id:"portrait_land",s:"Ubah foto portrait menjadi landscape 16:9 tanpa memotong bagian foto. Area kosong diperluas dengan latar blur atau warna polos.",i:"🖼️",t:"Portrait ke Landscape",a:"image/*",m:1,min:1,x:"jpg",fn:portraitToLandscape,sel:[["ai","AI Generative Outpainting (butuh API)"],["blur","Latar blur dari foto"],["white","Latar putih"],["black","Latar hitam"]],h:"AI memperluas sisi kiri/kanan. Bagian tengah ditempel ulang dari foto asli agar tidak ikut diubah. Mode AI membutuhkan FAL_KEY di Vercel dan penggunaan API berbayar; mode blur/warna tetap gratis di browser."},
+{id:"portrait_land",s:"Ubah foto portrait menjadi landscape 16:9 tanpa memotong bagian foto. Area kosong diperluas dengan latar blur atau warna polos.",i:"🖼️",t:"Portrait ke Landscape",a:"image/*",m:1,min:1,x:"jpg",fn:portraitToLandscape,sel:[["smart","Smart Extend gratis (tepi dicerminkan + diperhalus)"],["blur","Latar blur dari foto"],["white","Latar putih"],["black","Latar hitam"]],h:"Smart Extend memperluas sisi kiri/kanan langsung di browser: tepi foto dicerminkan, diperhalus, dan disambung mulus. Gratis tanpa batas, tanpa API key, dan foto tidak dikirim ke server mana pun."},
 {id:"img_rs",s:"Ubah dimensi, rasio terjaga.",i:"📐",t:"Ubah Ukuran Gambar",a:"image/*",x:"jpg",fn:img_rs,tp:"Lebar (px), mis. 1200",sel:[[".9","Kualitas tinggi"],[".75","Seimbang"],[".55","Hemat"]]},
 {id:"photo_studio",s:"Edit foto langsung di browser. File asli tidak ditimpa.",i:"🎨",t:"Studio Foto",a:"image/*",m:0,x:"jpg",fn:photoStudio,studio:1,h:"Atur crop dalam persen, rotasi, pencerminan, cahaya, kontras, dan format ekspor. Pemrosesan lokal; tidak mengunggah foto."},
 {id:"c_pdf",s:"Persempit berkas, tanpa saksi.",i:"📕",t:"Kompres PDF",a:".pdf",c:1,x:"pdf",fn:c_pdf,h:"Ringan: rapikan struktur. Sedang/Kuat atau target: halaman jadi gambar (teks tidak bisa diseleksi)."},

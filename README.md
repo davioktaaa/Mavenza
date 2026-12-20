@@ -17,15 +17,14 @@ Aplikasi menggunakan fungsi serverless Vercel pada folder `api/`. Untuk menguji 
 1. Impor repository ini ke Vercel.
 2. Pilih framework preset **Other**.
 3. Tambahkan environment variable yang dibutuhkan:
-   - `FAL_KEY` untuk fitur AI Outpainting.
-   - `GEMINI_API_KEY` untuk pemeriksaan koneksi Gemini.
+   - `GEMINI_API_KEY` (opsional, tier gratis Google AI Studio) untuk pemeriksaan koneksi Gemini.
 4. Deploy ulang setelah mengubah environment variable.
 
 API key hanya dibaca oleh fungsi server. Jangan menaruh key di `index.html`, file konfigurasi publik, atau commit Git. Fitur non-AI tetap dapat digunakan tanpa kedua key tersebut. Gemini memakai model `gemini-3.5-flash-lite` untuk tes koneksi. Tes koneksi mencoba ulang gangguan sementara; kesalahan key, kuota, atau akses model tetap perlu diperbaiki di akun penyedia.
 
-## Catatan AI Outpainting
+## Portrait ke Landscape (Smart Extend, gratis)
 
-Foto otomatis diskalakan dan dikodekan ulang di browser sebelum dikirim (orientasi EXIF diterapkan, tiap sisi perluasan maksimal 700 px, berkas maksimal ±2,8 MB), sehingga foto portrait tinggi dari kamera ponsel tidak lagi ditolak. Foto yang sudah landscape ditolak dengan pesan yang jelas. Tes Gemini otomatis mencoba ulang tanpa `thinkingConfig` bila parameter itu ditolak.
+Perluasan sisi foto berjalan sepenuhnya di browser tanpa API berbayar, tanpa API key, dan tanpa mengirim foto ke server. Tepi foto dicerminkan, diperhalus, lalu disambung mulus dengan foto asli. Ini bukan AI generatif, sehingga detail baru tidak dikarang; hasilnya paling baik untuk latar yang polos atau berkabur.
 
 ## Mengatur tampilan
 

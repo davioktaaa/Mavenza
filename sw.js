@@ -1,5 +1,5 @@
 // Halaman utama memakai jaringan lebih dulu agar pembaruan langsung terlihat; aset lain memakai cache agar tetap bisa dibuka offline.
-const C="mavenza-navy-v9";
+const C="mavenza-navy-v10";
 self.addEventListener("install",()=>self.skipWaiting());
 self.addEventListener("activate",e=>e.waitUntil(caches.keys().then(ks=>Promise.all(ks.filter(k=>k!==C&&k.startsWith("mavenza-")).map(k=>caches.delete(k)))).then(()=>clients.claim())));
 self.addEventListener("fetch",e=>{
