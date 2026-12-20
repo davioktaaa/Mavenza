@@ -28,7 +28,7 @@ Alur: (1) browser membuat `imageCanvas` 16:9 (foto asli di tengah, latar hitam) 
 
 Foto dikirim ke server dan layanan Hugging Face. Tidak ada mode mirror/blur; tersedia juga latar putih/hitam tanpa AI.
 
-Environment Variables Vercel: `HF_TOKEN`, `HF_SPACE_URL`, opsional `HF_SPACE_API` (default `predict`) dan `HF_SPACE_SECRET`. Model `diffusers/stable-diffusion-xl-1.0-inpainting-0.1` tidak tersedia di HF Inference API, sehingga dipanggil lewat Space.
+Environment Variables Vercel: `HF_TOKEN` (wajib). Opsional: `HF_SPACE_URL` (default Space `Fabrice-TIERCELIN/Inpaint`) dan `HF_SPACE_API` (default `inpaint`). Model `diffusers/stable-diffusion-xl-1.0-inpainting-0.1` tidak tersedia di HF Inference API, sehingga dipanggil lewat Space. Batas fungsi Vercel Hobby 60 detik: bila Space antre atau GPU habis, proses bisa gagal dan perlu diulang.
 
 ## Mengatur tampilan
 
